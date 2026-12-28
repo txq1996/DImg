@@ -107,8 +107,8 @@ func liveBackupSize(path string) (uint64, bool) {
 func (a *App) renderFlowProgress(c *canvas) {
 	f := a.flow
 	W, H := a.winW, a.winH
-	x := 28
-	y := 52
+	x := 32
+	y := 50
 	c.text(fontTitle, x, y, colText, fitText(fontTitle, f.title, W-2*x))
 	y += 28
 	elapsed := time.Since(f.start).Round(time.Second)
@@ -121,60 +121,77 @@ func (a *App) renderFlowProgress(c *canvas) {
 	}
 	c.text(fontSmall, x, y, colMuted, fitText(fontSmall, info, W-2*x))
 
-	stageTop := y + 24
+	// 与“修改”页一致：表头 + 圆角行卡片。
+	rowX := 24
+	rowW := W - 48
 	bottomY := H - 16 - 38
-	stageBottom := bottomY - 10
-	avail := stageBottom - stageTop
+	dividerY := bottomY - 12
+	listBottom := dividerY - 8
+	colHdrY := y + 26
+	listTop := colHdrY + 20
+	avail := listBottom - listTop
 	if avail < 40 {
 		avail = 40
 	}
+
+	nameX := rowX + 12
+	nameW := rowW * 30 / 100
+	rightX := rowX + rowW - 12
+	timeW := tw(fontSmall, "00:00")
+	statusW := tw(fontSmall, "进行中")
+	sizeW := tw(fontSmall, "9999.9 GB")
+	timeRight := rightX
+	statusRight := timeRight - timeW - 14
+	sizeX := nameX + nameW + 16
+	barX := sizeX + sizeW + 16
+	barRight := statusRight - statusW - 14
+	barW := barRight - barX
+	if barW < 60 {
+		barW = 60
+	}
+
+	c.text(fontSmall, nameX, colHdrY, colMuted, "阶段 / 分区")
+	c.text(fontSmall, sizeX, colHdrY, colMuted, "大小")
+	c.text(fontSmall, barX, colHdrY, colMuted, "进度")
+	c.text(fontSmall, statusRight-tw(fontSmall, "状态"), colHdrY, colMuted, "状态")
+	c.text(fontSmall, timeRight-tw(fontSmall, "用时"), colHdrY, colMuted, "用时")
+
 	stages := a.prog.stages
 	n := len(stages)
-
-	// 行高随可用高度自适应，阶段较少时拉伸并垂直居中，避免页面显得太空。
-	rowH := 64
-	if n > 0 {
-		if fit := avail / n; fit < rowH {
-			rowH = fit
+	rowH, rowStep := edRowH, edRowStep
+	if n > 0 && n*rowStep > avail {
+		rowStep = avail / n
+		if rowStep < 22 {
+			rowStep = 22
 		}
-		if rowH < 20 {
-			rowH = 20
-		}
-	}
-	blockH := n * rowH
-	if blockH < avail {
-		stageTop += (avail - blockH) / 2
-	}
-
-	// 进度条占满分区名与右侧百分比/用时之间的剩余宽度。
-	nameW := (W - 2*x) * 34 / 100
-	right := W - 24
-	elapsedW := tw(fontSmall, "00:00")
-	pctW := tw(fontSmall, "进行中")
-	elapsedX := right - elapsedW
-	pctX := elapsedX - 16 - pctW
-	barX := x + nameW + 12
-	barW := pctX - 12 - barX
-	if barW < 40 {
-		barW = 40
+		rowH = rowStep - 4
 	}
 
 	for i, st := range stages {
-		ry := stageTop + i*rowH
+		rowY := listTop + i*rowStep
+		if rowY+rowH > listBottom {
+			break
+		}
+		c.rrect(rowX, rowY, rowW, rowH, 6, colPanel)
+
 		nameCol := colText
 		if st.status == stageWait {
 			nameCol = colMuted
 		}
-		c.text(fontBody, x, vtop(fontBody, ry, rowH), nameCol, fitText(fontBody, st.name, nameW))
+		c.text(fontBody, nameX, vtop(fontBody, rowY, rowH), nameCol, fitText(fontBody, st.name, nameW))
+
+		sizeText := "—"
+		if st.size > 0 {
+			sizeText = fmtSize(st.size)
+		}
+		c.text(fontSmall, sizeX, vtop(fontSmall, rowY, rowH), colMuted, fitText(fontSmall, sizeText, sizeW))
 
 		barH := 10
-		if rowH >= 48 {
-			barH = 14
-		} else if rowH < 32 {
+		if rowH < 30 {
 			barH = 8
 		}
 		rad := barH / 2
-		bar := rect{barX, ry + (rowH-barH)/2, barW, barH}
+		bar := rect{barX, rowY + (rowH-barH)/2, barW, barH}
 		c.rbox(bar.x, bar.y, bar.w, bar.h, rad, colInput, colBorder)
 		fr := st.frac
 		if st.status == stageDone || st.status == stageFail {
@@ -195,23 +212,27 @@ func (a *App) renderFlowProgress(c *canvas) {
 			}
 			c.rrect(bar.x+1, bar.y+1, pw, bar.h-2, rad-1, fillCol)
 		}
-		pctText := ""
+
+		pctText := "等待"
+		statusCol := colMuted
 		switch st.status {
-		case stageWait:
-			pctText = "等待"
 		case stageRunning:
 			if st.frac > 0 {
 				pctText = fmt.Sprintf("%.0f%%", st.frac*100)
 			} else {
 				pctText = "进行中"
 			}
+			statusCol = colAccent
 		case stageDone:
 			pctText = "完成"
+			statusCol = colOk
 		case stageFail:
 			pctText = "失败"
+			statusCol = colErr
 		}
-		textTop := vtop(fontSmall, ry, rowH)
-		c.text(fontSmall, pctX+pctW-tw(fontSmall, pctText), textTop, colMuted, pctText)
+		textTop := vtop(fontSmall, rowY, rowH)
+		c.text(fontSmall, statusRight-tw(fontSmall, pctText), textTop, statusCol, pctText)
+
 		el := st.elapsed
 		if st.status == stageRunning && !st.start.IsZero() {
 			el = time.Since(st.start)
@@ -220,8 +241,10 @@ func (a *App) renderFlowProgress(c *canvas) {
 		if st.status == stageWait {
 			timeText = "--:--"
 		}
-		c.text(fontSmall, elapsedX+elapsedW-tw(fontSmall, timeText), textTop, colMuted, timeText)
+		c.text(fontSmall, timeRight-tw(fontSmall, timeText), textTop, colMuted, timeText)
 	}
+
+	c.fill(24, dividerY, W-48, 1, colBorder)
 }
 
 func (a *App) renderFlow(c *canvas) {
