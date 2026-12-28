@@ -38,6 +38,8 @@ type progState struct {
 	frac      float64
 	overall   float64
 	log       string
+	stages    []stageItem
+	logs      []string
 }
 
 type browser struct {
@@ -78,8 +80,10 @@ type App struct {
 	pathE      entry
 	focusField int // 0 无 1 主窗口镜像路径 2 文件选择窗路径 3 文件选择窗文件名
 	hint       string
-	expand     bool // 恢复时是否自动扩容
-	tab        int  // 0 备份 1 恢复 2 修改镜像元数据
+	expand     bool // 恢复自动扩容选项
+	advBackup  bool // 备份：高级选项开关（默认关闭）
+	advRestore bool // 恢复：高级选项开关（默认关闭）
+	tab        int  // 0 备份 1 恢复 2 修改
 
 	editHeader          *imageHeader
 	editPath            string
@@ -413,9 +417,7 @@ func (a *App) handleButton(e xproto.ButtonPressEvent) {
 
 func (a *App) mainClick(x, y int, btn xproto.Button) {
 	if a.flow != nil {
-		if btn == 1 {
-			a.flowClick(x, y)
-		}
+		a.flowClick(x, y, btn)
 		return
 	}
 	if btn == 1 {
@@ -502,8 +504,20 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 			a.ddOpen = true
 			a.ddElasticOpen = false
 			a.dirtyMain = true
-		case rElastic.hit(x, y):
+		case rAdvBackup.hit(x, y):
 			if a.running {
+				return
+			}
+			a.advBackup = !a.advBackup
+			if !a.advBackup {
+				a.elasticSel = 0
+				a.ddElasticOpen = false
+			}
+			a.ddOpen = false
+			a.layoutMain()
+			a.dirtyMain = true
+		case rElastic.hit(x, y):
+			if a.running || !a.advBackup {
 				return
 			}
 			if _, ok := a.currentDisk(); !ok {
@@ -556,8 +570,15 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 				return
 			}
 			a.openBrowse()
-		case rExpand.hit(x, y):
+		case rAdvRestore.hit(x, y):
 			if a.running {
+				return
+			}
+			a.advRestore = !a.advRestore
+			a.layoutMain()
+			a.dirtyMain = true
+		case rExpand.hit(x, y):
+			if a.running || !a.advRestore {
 				return
 			}
 			a.expand = !a.expand
@@ -1171,7 +1192,7 @@ func (a *App) onBackup() {
 
 	elasticN := 0
 	elasticDesc := "不设置"
-	if a.elasticSel > 0 && a.elasticSel <= len(d.Children) {
+	if a.advBackup && a.elasticSel > 0 && a.elasticSel <= len(d.Children) {
 		ep := d.Children[a.elasticSel-1]
 		elasticN = ep.PartN
 		fs := ep.FSType
@@ -1183,16 +1204,18 @@ func (a *App) onBackup() {
 	lines := []string{
 		fmt.Sprintf("源磁盘: %s（%s，%d 个分区）", d.Path, fmtSize(d.Size), len(d.Children)),
 		fmt.Sprintf("输出镜像: %s", target),
-		fmt.Sprintf("自动扩容分区: %s", elasticDesc),
-		"",
 	}
+	if a.advBackup {
+		lines = append(lines, fmt.Sprintf("自动扩容分区: %s", elasticDesc))
+	}
+	lines = append(lines, "")
 	if exists {
 		lines = append(lines, "目标镜像已存在，开始备份将覆盖它！")
 	}
 	lines = append(lines, "备份过程请勿断电或拔出磁盘。")
 	a.flow = &opFlow{
 		kind: "backup", phase: flowConfirm, title: "确认备份", lines: lines,
-		okText: "开始备份", cancelText: "返回",
+		okText: "开始备份", cancelText: "取消",
 		onConfirm: func() {
 			if exists {
 				if err := os.Remove(target); err != nil {
@@ -1257,8 +1280,9 @@ func (a *App) onRestore() {
 			growNames = append(growNames, fmt.Sprintf("%s +%s", p.Path, fmtSize(p.GrowBytes)))
 		}
 	}
-	if !a.expand {
-		msg += "\n\n未勾选自动扩容：将按镜像原始分区元数据恢复（不应用修改后的分区大小和自动扩容设置）。"
+	autoExpand := a.advRestore && a.expand
+	if !autoExpand {
+		msg += "\n\n未启用自动扩容：将按镜像原始分区元数据恢复（忽略修改后的分区大小与自动扩容分区）。"
 	} else {
 		if len(growNames) > 0 {
 			msg += "\n\n将应用镜像中调整的分区大小: " + strings.Join(growNames, "，")
@@ -1279,7 +1303,7 @@ func (a *App) onRestore() {
 	}
 	a.flow = &opFlow{
 		kind: "restore", phase: flowConfirm, title: "确认恢复", lines: strings.Split(msg, "\n"),
-		okText: "确认恢复", cancelText: "返回", danger: true,
+		okText: "开始恢复", cancelText: "取消", danger: true,
 		onConfirm: func() {
 			a.startOp("restore", d, path, h, 0)
 		},
@@ -1290,6 +1314,34 @@ func (a *App) onRestore() {
 
 func (a *App) post(fn func()) {
 	a.ui <- fn
+}
+
+func cloneStages(src []stageItem) []stageItem {
+	dst := make([]stageItem, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func fsLabel(fs string) string {
+	if fs == "" {
+		return "raw"
+	}
+	return fs
+}
+
+func buildOpStages(kind string, d diskInfo, h *imageHeader) []stageItem {
+	if kind == "backup" {
+		stages := []stageItem{{name: "磁盘头部 1MiB"}}
+		for _, p := range d.Children {
+			stages = append(stages, stageItem{name: fmt.Sprintf("%s (%s)", p.Path, fsLabel(p.FSType))})
+		}
+		return stages
+	}
+	stages := []stageItem{{name: "磁盘头部 / 分区表"}}
+	for _, p := range h.Partitions {
+		stages = append(stages, stageItem{name: fmt.Sprintf("%s (%s)", p.Path, fsLabel(p.FSType))})
+	}
+	return stages
 }
 
 func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elasticN int) {
@@ -1303,9 +1355,8 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 		a.closeBrowse()
 	}
 	var args []string
-	totalStages := 1 + len(d.Children)
 	title := "正在备份 " + d.Path
-	expand := kind == "restore" && a.expand
+	expand := kind == "restore" && a.advRestore && a.expand
 	if kind == "backup" {
 		args = []string{"backup", d.Path, path}
 		if elasticN > 0 {
@@ -1314,24 +1365,14 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	} else {
 		hasElastic := false
 		hasHeaderGrow := false
-		growTasks := 0
 		for _, p := range h.Partitions {
 			if p.Elastic {
 				hasElastic = true
 			}
 			if p.GrowBytes > 0 {
 				hasHeaderGrow = true
-				growTasks++
 			}
 		}
-		if expand {
-			if hasElastic {
-				growTasks++
-			} else if !hasHeaderGrow {
-				growTasks++
-			}
-		}
-		totalStages = 1 + len(h.Partitions) + growTasks
 		args = []string{"restore", path, d.Path}
 		if !expand {
 			args = append(args, "--no-expand")
@@ -1341,7 +1382,6 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 		title = "正在恢复镜像到 " + d.Path
 	}
 	cmd := exec.Command(cli, args...)
-	cmd.Env = append(os.Environ(), "DIMG_VERBOSE=1")
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		a.flow = nil
@@ -1363,7 +1403,6 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	pw.Close()
 	a.running = true
 	a.opCanceled = false
-	a.prog = progState{stageName: "准备中..."}
 	flowStart := time.Now()
 	if a.flow == nil {
 		a.flow = &opFlow{kind: kind}
@@ -1372,21 +1411,102 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	a.flow.title = title
 	a.flow.start = flowStart
 	a.flow.resultMsg = ""
+	a.flow.logScroll = 0
+	a.flow.stopConfirm = false
 	a.flow.onCancel = func() {
 		a.opCanceled = true
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 	}
+	initStages := buildOpStages(kind, d, h)
+	if len(initStages) == 0 {
+		initStages = []stageItem{{name: "准备中"}}
+	}
+	initStages[0].status = stageRunning
+	initStages[0].start = flowStart
+	a.prog = progState{stages: cloneStages(initStages), logs: nil, overall: 0}
 	a.dirtyMain = true
 
 	go func() {
 		defer pr.Close()
 		reader := bufio.NewReader(pr)
-		stage := 0
-		stageName := "准备中..."
-		frac := 0.0
-		var logLines []string
+		stages := cloneStages(initStages)
+		var logs []string
+		cur := 0
+
+		overall := func() float64 {
+			if len(stages) == 0 {
+				return 0
+			}
+			sum := 0.0
+			for _, st := range stages {
+				if st.status == stageDone || st.status == stageFail {
+					sum += 1
+				} else if st.status == stageRunning {
+					sum += st.frac
+				}
+			}
+			return sum / float64(len(stages)) * 100
+		}
+		postProgress := func() {
+			stCopy := cloneStages(stages)
+			lgCopy := append([]string(nil), logs...)
+			ov := overall()
+			name := ""
+			frac := 0.0
+			if cur >= 0 && cur < len(stages) {
+				name = stages[cur].name
+				frac = stages[cur].frac
+			}
+			a.post(func() {
+				a.prog.stages = stCopy
+				a.prog.logs = lgCopy
+				a.prog.overall = ov
+				a.prog.stageName = name
+				a.prog.frac = frac
+				a.dirtyMain = true
+			})
+		}
+		appendLog := func(s string) {
+			logs = append(logs, s)
+			if len(logs) > 3000 {
+				logs = logs[len(logs)-3000:]
+			}
+		}
+		finishRunning := func(status int) {
+			now := time.Now()
+			for i := range stages {
+				if stages[i].status == stageRunning {
+					stages[i].status = status
+					if status == stageDone {
+						stages[i].frac = 1
+					}
+					if !stages[i].start.IsZero() {
+						stages[i].elapsed = now.Sub(stages[i].start)
+					}
+				}
+			}
+		}
+		startStage := func(idx int) {
+			if idx < 0 || idx >= len(stages) {
+				return
+			}
+			finishRunning(stageDone)
+			stages[idx].status = stageRunning
+			stages[idx].start = time.Now()
+			stages[idx].elapsed = 0
+			stages[idx].frac = 0
+			cur = idx
+		}
+		findStageByPath := func(path string) int {
+			for i := range stages {
+				if stages[i].name == path || strings.HasPrefix(stages[i].name, path+" ") {
+					return i
+				}
+			}
+			return -1
+		}
 		var line strings.Builder
 		flush := func() {
 			s := strings.TrimSpace(line.String())
@@ -1400,72 +1520,67 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 					return
 				}
 			}
-			switch {
-			case strings.HasPrefix(s, "Elapsed:"), strings.HasPrefix(s, "Total Time:"),
-				strings.HasPrefix(s, "Partclone"), strings.HasPrefix(s, "Starting to"),
-				strings.HasPrefix(s, "Reading Super"), strings.HasPrefix(s, "Calculating bitmap"),
-				strings.HasPrefix(s, "done!"), strings.HasPrefix(s, "File system:"),
-				strings.HasPrefix(s, "Device size:"), strings.HasPrefix(s, "Space in use:"),
-				strings.HasPrefix(s, "Free Space:"), strings.HasPrefix(s, "Block size:"),
-				strings.HasPrefix(s, "Syncing"), strings.HasPrefix(s, "Cloned successfully"),
-				strings.HasPrefix(s, "Partclone successfully"):
-				// 忽略 partclone 的样板输出
-			default:
-				logLines = append(logLines, s)
-				if len(logLines) > 4 {
-					logLines = logLines[len(logLines)-4:]
-				}
-			}
-			if m2 := pctRe.FindStringSubmatch(s); m2 != nil {
-				if v, e := strconv.ParseFloat(m2[1], 64); e == nil {
-					frac = v / 100.0
-				}
-			}
-			if kind == "backup" {
-				if strings.HasPrefix(s, "备份磁盘头部") {
-					stage = 0
-					stageName = "备份磁盘头部"
-					frac = 0
-				} else if strings.HasPrefix(s, "备份 /dev/") {
-					stage++
-					if i := strings.Index(s, "("); i > 0 {
-						stageName = strings.TrimSpace(s[:i])
-					} else {
-						stageName = s
+			if m := pctRe.FindStringSubmatch(s); m != nil {
+				if v, e := strconv.ParseFloat(m[1], 64); e == nil && cur >= 0 && cur < len(stages) {
+					v /= 100
+					if v > 1 {
+						v = 1
 					}
-					frac = 0
+					stages[cur].frac = v
+					postProgress()
 				}
-			} else if strings.HasPrefix(s, "恢复 /dev/") {
-				stage++
-				if i := strings.Index(s, " -> "); i > 0 {
-					stageName = "恢复 " + strings.TrimSpace(s[:i])
-				} else {
-					stageName = s
+				return
+			}
+			if m := rawProgRe.FindStringSubmatch(s); m != nil {
+				if v, e := strconv.ParseFloat(m[1], 64); e == nil && cur >= 0 && cur < len(stages) {
+					v /= 100
+					if v > 1 {
+						v = 1
+					}
+					stages[cur].frac = v
+					postProgress()
 				}
-				frac = 0
-			} else if strings.HasPrefix(s, "扩容文件系统") {
-				stage++
-				stageName = strings.TrimRight(strings.TrimSpace(s), ".…")
-				frac = 0
+				return
 			}
-			overall := (float64(stage) + frac) / float64(totalStages) * 100
-			if overall > 99.9 && stage+1 < totalStages {
-				overall = 99.9
+			if kind == "backup" && strings.HasPrefix(s, "备份磁盘头部") {
+				startStage(0)
+				appendLog(s)
+				postProgress()
+				return
 			}
-			if overall < 0 {
-				overall = 0
+			if kind == "backup" && strings.HasPrefix(s, "备份 /dev/") {
+				fields := strings.Fields(strings.TrimPrefix(s, "备份 "))
+				if len(fields) > 0 {
+					if idx := findStageByPath(fields[0]); idx >= 0 {
+						startStage(idx)
+					}
+				}
+				appendLog(s)
+				postProgress()
+				return
 			}
-			if overall > 100 {
-				overall = 100
+			if kind == "restore" && strings.HasPrefix(s, "恢复 /dev/") {
+				fields := strings.Fields(strings.TrimPrefix(s, "恢复 "))
+				if len(fields) > 0 {
+					if idx := findStageByPath(fields[0]); idx >= 0 {
+						startStage(idx)
+					}
+				}
+				appendLog(s)
+				postProgress()
+				return
 			}
-			lg := strings.Join(logLines, "  |  ")
-			a.post(func() {
-				a.prog.stageName = stageName
-				a.prog.frac = frac
-				a.prog.overall = overall
-				a.prog.log = lg
-				a.dirtyMain = true
-			})
+			if kind == "restore" && strings.HasPrefix(s, "扩容文件系统") {
+				finishRunning(stageDone)
+				name := strings.TrimRight(strings.TrimSpace(s), ".…")
+				stages = append(stages, stageItem{name: name, status: stageRunning, start: time.Now()})
+				cur = len(stages) - 1
+				appendLog(s)
+				postProgress()
+				return
+			}
+			appendLog(s)
+			postProgress()
 		}
 		buf := make([]byte, 4096)
 		for {
@@ -1484,7 +1599,8 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 		}
 		werr := cmd.Wait()
 		elapsed := time.Since(flowStart).Round(time.Second)
-		finalLogs := append([]string(nil), logLines...)
+		finalLogs := append([]string(nil), logs...)
+		finalStages := cloneStages(stages)
 		a.post(func() {
 			a.running = false
 			a.dirtyMain = true
@@ -1497,20 +1613,51 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 				f = &opFlow{kind: kind}
 				a.flow = f
 			}
+			now := time.Now()
+			sum := 0.0
+			for i := range finalStages {
+				st := &finalStages[i]
+				if st.status == stageRunning {
+					if a.opCanceled || werr != nil {
+						st.status = stageFail
+					} else {
+						st.status = stageDone
+						st.frac = 1
+					}
+				}
+				if !st.start.IsZero() && (st.status == stageDone || st.status == stageFail) && st.elapsed == 0 {
+					st.elapsed = now.Sub(st.start)
+				}
+				if st.status == stageDone || st.status == stageFail {
+					sum += 1
+				} else if st.status == stageRunning {
+					sum += st.frac
+				}
+			}
+			a.prog.stages = finalStages
+			a.prog.logs = finalLogs
+			if len(finalStages) > 0 {
+				a.prog.overall = sum / float64(len(finalStages)) * 100
+			}
 			f.onCancel = nil
-			f.okText = "返回"
+			f.okText = "确定"
 			f.cancelText = ""
+			f.stopConfirm = false
 			if a.opCanceled {
 				f.phase = flowDone
-				f.title = "已取消"
-				f.resultMsg = "操作已取消。"
+				f.title = "已停止"
+				f.resultMsg = "操作已停止。"
 				f.resultErr = false
 				return
 			}
 			if werr != nil {
 				msg := fmt.Sprintf("操作失败: %v", werr)
 				if len(finalLogs) > 0 {
-					msg += "\n\n最近输出:\n" + strings.Join(finalLogs, "\n")
+					tail := finalLogs
+					if len(tail) > 8 {
+						tail = tail[len(tail)-8:]
+					}
+					msg += "\n\n最近输出:\n" + strings.Join(tail, "\n")
 				}
 				f.phase = flowError
 				f.title = "操作失败"

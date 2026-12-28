@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	appTitle  = "磁盘镜像备份&恢复工具"
+	appTitle  = "dimg磁盘工具"
 	imgSuffix = ".dimg"
 )
 
@@ -230,3 +230,4 @@ func fmtSize(b uint64) string {
 }
 
 var pctRe = regexp.MustCompile(`Completed:\s*([0-9]+(?:\.[0-9]+)?)%`)
+var rawProgRe = regexp.MustCompile(`^进度[ ]+[^:]+:[ ]*([0-9]+(?:[.][0-9]+)?)%`)

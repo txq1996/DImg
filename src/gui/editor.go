@@ -135,6 +135,7 @@ func (a *App) switchTab(tab int) {
 	a.editFocusIdx = -1
 	a.notice = ""
 	a.noticeErr = false
+	a.layoutMain()
 	if tab == 2 {
 		a.loadEditTab()
 	}
@@ -334,7 +335,7 @@ func (a *App) editorSave() {
 		return
 	}
 	a.loadEditTab()
-	a.notice = "镜像元数据已更新（" + filepath.Base(path) + "）：原始分区数据未改动，恢复时按新的分区大小布局并扩容对应文件系统。"
+	a.notice = "已保存（" + filepath.Base(path) + "）"
 	a.noticeErr = false
 	a.dirtyMain = true
 }
@@ -342,7 +343,7 @@ func (a *App) editorSave() {
 func (a *App) renderEditTab(c *canvas) {
 	W := a.winW
 	c.text(15, 32, vtop(15, rEditPath.y, rEditPath.h), colText, "镜像路径")
-	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
+	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "镜像路径（.dimg）", 15)
 	drawButton(c, rEditBrowse, "浏览...", btnSecondary, a.running)
 	drawButton(c, rEditLoad, "加载", btnSecondary, a.running)
 
@@ -355,18 +356,17 @@ func (a *App) renderEditTab(c *canvas) {
 		msg := a.editErr
 		col := colErr
 		if msg == "" {
-			msg = "请填写镜像路径并点击“加载”"
+			msg = "选择镜像后点击“加载”"
 			col = colMuted
 		}
 		c.text(14, 32, edInfoY+4, col, fitText(14, msg, W-72))
 	} else {
 		h := a.editHeader
-		info := fmt.Sprintf("源盘 %s · 原始容量 %s · %d 个分区   （仅支持扩大 partclone 备份或 swap 的可扩容主分区；原始数据保持不变）",
-			h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions))
+		info := fmt.Sprintf("%s · %s · %d 个分区", h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions))
 		c.text(13, 32, edInfoY, colMuted, fitText(13, info, W-64))
-		c.text(14, 32, edColHdrY, colMuted, "分区 / 文件系统 / 原始大小")
-		c.text(14, growX, edColHdrY, colMuted, "扩容大小（如 +20G）")
-		c.text(14, elasticX, edColHdrY, colMuted, "自动扩容")
+		c.text(13, 32, edColHdrY, colMuted, "分区")
+		c.text(13, growX, edColHdrY, colMuted, "扩容大小")
+		c.text(13, elasticX, edColHdrY, colMuted, "自动扩容")
 
 		visible := a.editRowsVisible()
 		n := len(h.Partitions)
@@ -402,7 +402,7 @@ func (a *App) renderEditTab(c *canvas) {
 				c.rbox(growR.x, growR.y, growR.w, growR.h, 6, colDisabled, colBorder)
 				txt := "不支持"
 				if a.editGrowEligible[idx] && idx == a.editElasticIdx {
-					txt = "由自动扩容决定"
+					txt = "—"
 				}
 				c.text(13, growR.x+10, vtop(13, growR.y, growR.h), colMuted, fitText(13, txt, growR.w-20))
 			}
@@ -452,6 +452,6 @@ func (a *App) renderEditTab(c *canvas) {
 	}
 	c.fill(24, edDividerY, W-48, 1, colBorder)
 	if a.editHeader != nil {
-		drawButton(c, a.editSaveRect(), "保存修改", btnPrimary, a.running)
+		drawButton(c, a.editSaveRect(), "保存", btnPrimary, a.running)
 	}
 }

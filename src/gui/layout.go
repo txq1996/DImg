@@ -31,7 +31,7 @@ func (a *App) layoutMain() {
 	// 简洁标签栏（下划线风格）
 	rTabBackup = rect{24, 6, 96, 38}
 	rTabRestore = rect{126, 6, 96, 38}
-	rTabEdit = rect{228, 6, 168, 38}
+	rTabEdit = rect{228, 6, 112, 38}
 
 	fieldX := 112
 	rightPad := 28
@@ -45,9 +45,25 @@ func (a *App) layoutMain() {
 	rSelect = rect{fieldX, y1, rRefresh.x - 8 - fieldX, rowH}
 	rBrowse = rect{W - rightPad - btnW, y2, btnW, rowH}
 	rPath = rect{fieldX, y2, rBrowse.x - 8 - fieldX, rowH}
-	rElastic = rect{fieldX, y3, W - rightPad - fieldX, rowH}
-	rExpand = rect{fieldX, y3 + 3, W - rightPad - fieldX, 28}
-	noticeY = y3 + 54
+	rAdvBackup = rect{fieldX, y3 + 3, W - rightPad - fieldX, 28}
+	rAdvRestore = rect{fieldX, y3 + 3, W - rightPad - fieldX, 28}
+	noticeY = y3 + 46
+	rElastic = rect{}
+	rExpand = rect{}
+	if a.advBackup {
+		y4 := y3 + 46
+		rElastic = rect{fieldX, y4, W - rightPad - fieldX, rowH}
+		if a.tab == 0 {
+			noticeY = y4 + 50
+		}
+	}
+	if a.advRestore {
+		y4 := y3 + 46
+		rExpand = rect{fieldX, y4 + 3, W - rightPad - fieldX, 28}
+		if a.tab == 1 {
+			noticeY = y4 + 50
+		}
+	}
 
 	bottomY := H - 22 - 42
 	rBackup = rect{W - rightPad - 190, bottomY, 190, 42}

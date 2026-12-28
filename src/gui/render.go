@@ -61,12 +61,14 @@ var (
 	rTabRestore = rect{162, 16, 130, 36}
 	rTabEdit    = rect{300, 16, 156, 36}
 
-	rSelect  = rect{112, 96, mainW - 24 - 94 - 8 - 112, 36}
-	rRefresh = rect{mainW - 24 - 94, 96, 94, 36}
-	rPath    = rect{112, 148, mainW - 24 - 94 - 8 - 112, 36}
-	rBrowse  = rect{mainW - 24 - 94, 148, 94, 36}
-	rElastic = rect{112, 200, mainW - 24 - 112, 36}
-	rExpand  = rect{112, 200, mainW - 24 - 112, 26}
+	rSelect     = rect{112, 96, mainW - 24 - 94 - 8 - 112, 36}
+	rRefresh    = rect{mainW - 24 - 94, 96, 94, 36}
+	rPath       = rect{112, 148, mainW - 24 - 94 - 8 - 112, 36}
+	rBrowse     = rect{mainW - 24 - 94, 148, 94, 36}
+	rElastic    = rect{112, 200, mainW - 24 - 112, 36}
+	rExpand     = rect{112, 200, mainW - 24 - 112, 26}
+	rAdvBackup  = rect{112, 200, mainW - 24 - 112, 28}
+	rAdvRestore = rect{112, 200, mainW - 24 - 112, 28}
 
 	rEditPath   = rect{112, 92, mainW - 24 - 94 - 8 - 94 - 8 - 112, 36}
 	rEditBrowse = rect{mainW - 24 - 94 - 8 - 94, 92, 94, 36}
@@ -446,7 +448,7 @@ func (a *App) drawTabs(c *canvas) {
 	}{
 		{rTabBackup, "备份", 0},
 		{rTabRestore, "恢复", 1},
-		{rTabEdit, "修改镜像元数据", 2},
+		{rTabEdit, "修改", 2},
 	}
 	// 标签栏底部分隔线
 	c.fill(0, 43, a.winW, 1, colBorder)
@@ -512,6 +514,27 @@ func (a *App) drawDiskDropdown(c *canvas) {
 	}
 }
 
+func drawCheckboxRow(c *canvas, r rect, checked bool, label string, enabled bool) {
+	boxFill := colInput
+	fg := colText
+	if !enabled {
+		boxFill = colDisabled
+		fg = colMuted
+	}
+	cb := rect{r.x, r.y + (r.h-18)/2, 18, 18}
+	c.rbox(cb.x, cb.y, cb.w, cb.h, 4, boxFill, colBorder)
+	if checked {
+		c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colAccent, colAccent)
+		for i := 0; i < 4; i++ {
+			c.fill(cb.x+4+i, cb.y+9+i, 2, 2, colWhite)
+		}
+		for i := 0; i < 7; i++ {
+			c.fill(cb.x+8+i, cb.y+12-i, 2, 2, colWhite)
+		}
+	}
+	c.text(14, cb.x+28, vtop(14, r.y, r.h), fg, label)
+}
+
 // drawHintOrNotice 在表单下方绘制提示或内联错误/通知信息（不弹窗）。
 func (a *App) drawHintOrNotice(c *canvas) {
 	W := a.winW
@@ -542,28 +565,31 @@ func (a *App) renderBackupTab(c *canvas) {
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
-	// 弹性分区
-	c.text(15, 32, vtop(15, rElastic.y, rElastic.h), colText, "自动扩容")
-	eb := colBorder
-	if a.ddElasticOpen {
-		eb = colAccent
-	}
-	c.rbox(rElastic.x, rElastic.y, rElastic.w, rElastic.h, 6, colInput, eb)
-	eText := "不设置（不自动扩容）"
-	eCol := colMuted
-	if opts := a.elasticOptions(); len(opts) > 0 {
-		sel := a.elasticSel
-		if sel < 0 || sel >= len(opts) {
-			sel = 0
+	// 高级选项：默认不勾选，勾选后才可设置自动扩容分区
+	drawCheckboxRow(c, rAdvBackup, a.advBackup, "高级选项", !a.running)
+	if a.advBackup {
+		c.text(15, 32, vtop(15, rElastic.y, rElastic.h), colText, "自动扩容")
+		eb := colBorder
+		if a.ddElasticOpen {
+			eb = colAccent
 		}
-		eText = opts[sel]
-		if sel > 0 {
-			eCol = colText
+		c.rbox(rElastic.x, rElastic.y, rElastic.w, rElastic.h, 6, colInput, eb)
+		eText := "不设置（不自动扩容）"
+		eCol := colMuted
+		if opts := a.elasticOptions(); len(opts) > 0 {
+			sel := a.elasticSel
+			if sel < 0 || sel >= len(opts) {
+				sel = 0
+			}
+			eText = opts[sel]
+			if sel > 0 {
+				eCol = colText
+			}
 		}
+		c.text(15, rElastic.x+10, vtop(15, rElastic.y, rElastic.h), eCol,
+			fitText(15, eText, rElastic.w-36))
+		drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
 	}
-	c.text(15, rElastic.x+10, vtop(15, rElastic.y, rElastic.h), eCol,
-		fitText(15, eText, rElastic.w-36))
-	drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
 
 	a.drawHintOrNotice(c)
 
@@ -605,24 +631,11 @@ func (a *App) renderRestoreTab(c *canvas) {
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
-	// 扩容选项
-	cb := rect{rExpand.x, rExpand.y + (rExpand.h-18)/2, 18, 18}
-	c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colInput, colBorder)
-	if a.expand {
-		c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colAccent, colAccent)
-		for i := 0; i < 4; i++ {
-			c.fill(cb.x+4+i, cb.y+9+i, 2, 2, colWhite)
-		}
-		for i := 0; i < 7; i++ {
-			c.fill(cb.x+8+i, cb.y+12-i, 2, 2, colWhite)
-		}
+	// 高级选项：默认不勾选；勾选后才可设置自动扩容
+	drawCheckboxRow(c, rAdvRestore, a.advRestore, "高级选项", !a.running)
+	if a.advRestore {
+		drawCheckboxRow(c, rExpand, a.expand, "自动扩容（应用修改后的分区大小与自动扩容分区）", !a.running)
 	}
-	expCol := colText
-	if a.running {
-		expCol = colMuted
-	}
-	c.text(14, rExpand.x+28, vtop(14, rExpand.y, rExpand.h), expCol,
-		fitText(14, "自动扩容（应用镜像中调整的分区大小；未勾选则按原始元数据恢复）", rExpand.w-28))
 
 	a.drawHintOrNotice(c)
 

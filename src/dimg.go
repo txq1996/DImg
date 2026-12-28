@@ -25,9 +25,34 @@ const (
 	chunkSize   = 1024 * 1024
 )
 
-// verbose 为 true 时透传 partclone 等子进程的原始输出（含横幅/进度），
-// 默认只保留末尾用于报错诊断，避免刷屏。
-var verbose = os.Getenv("DIMG_VERBOSE") != ""
+// progressReader 在读取数据流时周期性输出百分比进度（用于 raw/dd 备份与恢复）。
+type progressReader struct {
+	r     io.Reader
+	total uint64
+	done  uint64
+	label string
+	last  time.Time
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.done += uint64(n)
+		now := time.Now()
+		if p.total > 0 && (now.Sub(p.last) >= 200*time.Millisecond || p.done >= p.total) {
+			pct := float64(p.done) / float64(p.total) * 100
+			if pct > 99.9 && p.done < p.total {
+				pct = 99.9
+			}
+			if pct > 100 {
+				pct = 100
+			}
+			fmt.Fprintf(os.Stderr, "进度 %s: %.1f%%\n", p.label, pct)
+			p.last = now
+		}
+	}
+	return n, err
+}
 
 // logTail 缓存子进程 stderr 的最后若干字节，供失败时附加到错误信息中。
 type logTail struct {
@@ -345,7 +370,7 @@ func readU32(r io.Reader, n *uint32) error {
 	*n = uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
 	return nil
 }
-func writePayload(w io.Writer, name string, source string, raw bool) (PayloadInfo, error) {
+func writePayload(w io.Writer, name string, source string, raw bool, expected uint64) (PayloadInfo, error) {
 	if len(name) > 65535 {
 		return PayloadInfo{}, fmt.Errorf("payload 名称过长")
 	}
@@ -367,7 +392,7 @@ func writePayload(w io.Writer, name string, source string, raw bool) (PayloadInf
 	} else {
 		producer = exec.Command(partcloneName(strings.TrimPrefix(name, "part:")), "-c", "-s", source, "-o", "-")
 	}
-	plog := &logTail{max: 4096, echo: verbose}
+	plog := &logTail{max: 4096, echo: true}
 	producer.Stderr = plog
 	pr, err := producer.StdoutPipe()
 	if err != nil {
@@ -393,7 +418,11 @@ func writePayload(w io.Writer, name string, source string, raw bool) (PayloadInf
 
 	copyDone := make(chan error, 1)
 	go func() {
-		_, e := io.Copy(zw, pr)
+		var src io.Reader = pr
+		if raw && expected > 0 {
+			src = &progressReader{r: pr, total: expected, label: source}
+		}
+		_, e := io.Copy(zw, src)
 		_ = zw.Close()
 		copyDone <- e
 	}()
@@ -643,7 +672,7 @@ func backup(disk, image, elastic string) error {
 		if !raw {
 			name = "part:" + p.FSType
 		}
-		pi, e := writePayload(f, name, p.Path, raw)
+		pi, e := writePayload(f, name, p.Path, raw, p.Size)
 		if e != nil {
 			return e
 		}
@@ -888,7 +917,7 @@ func restore(image, target string, expand, noExpand bool) error {
 			}
 		}
 		fmt.Printf("恢复 %s -> %s\n", p.Path, tp)
-		if err := restorePayloadToPartition(f, name, tp); err != nil {
+		if err := restorePayloadToPartition(f, name, tp, p.Size); err != nil {
 			return fmt.Errorf("恢复 %s 失败: %w", tp, err)
 		}
 	}
@@ -1691,7 +1720,7 @@ func restorePayload(r io.Reader, target string, head bool) error {
 	return dd.Wait()
 }
 
-func restorePayloadToPartition(r io.Reader, name, target string) error {
+func restorePayloadToPartition(r io.Reader, name, target string, expected uint64) error {
 	z := exec.Command("zstd", "-d", "-c")
 	z.Stderr = os.Stderr
 	zIn, err := z.StdinPipe()
@@ -1713,7 +1742,7 @@ func restorePayloadToPartition(r io.Reader, name, target string) error {
 	if err != nil {
 		return err
 	}
-	clog := &logTail{max: 4096, echo: verbose}
+	clog := &logTail{max: 4096, echo: true}
 	consumer.Stderr = clog
 	if err := consumer.Start(); err != nil {
 		return err
@@ -1723,7 +1752,15 @@ func restorePayloadToPartition(r io.Reader, name, target string) error {
 		return err
 	}
 	copyDone := make(chan error, 1)
-	go func() { _, e := io.Copy(cIn, zOut); _ = cIn.Close(); copyDone <- e }()
+	go func() {
+		var src io.Reader = zOut
+		if strings.HasPrefix(name, "raw:") && expected > 0 {
+			src = &progressReader{r: zOut, total: expected, label: target}
+		}
+		_, e := io.Copy(cIn, src)
+		_ = cIn.Close()
+		copyDone <- e
+	}()
 	_, err = consumePayload(r, zIn)
 	_ = zIn.Close()
 	if err != nil {
