@@ -1,365 +1,733 @@
 // dimg-gui: 极简图形界面，用于选择磁盘和镜像并执行备份/恢复。
-// 依赖同目录下的 dimg 命令行程序（找不到时会尝试 PATH）。
+// 纯 Go + X11（xgb）绘制，不依赖 cgo、OpenGL/Mesa 或 GTK，可任意交叉编译。
+// 依赖同目录下的 dimg 命令行程序（找不到时会尝试 PATH 与 /mnt/disk/dimg）。
 //
-// 构建（需 Alpine/musl 环境并安装 X11/GL 开发头文件，见 README）：
-//   CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o dimg-gui .
+// 构建（任意装有 Go 的环境，可指定 GOOS/GOARCH 交叉编译）：
+//
+//	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dimg-gui .
 package main
 
 import (
 	"bufio"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/layout"
-	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
+	"github.com/jezek/xgb"
+	"github.com/jezek/xgb/xproto"
 )
 
-const (
-	appTitle  = "磁盘镜像备份&恢复工具"
-	imgSuffix = ".dimg"
-	rowHeight = 40
-)
-
-type partitionInfo struct {
-	Path   string   `json:"path"`
-	Name   string   `json:"name"`
-	Size   uint64   `json:"size"`
-	Start  uint64   `json:"start"`
-	FSType string   `json:"fstype"`
-	Label  string   `json:"label"`
-	PartN  int      `json:"partn"`
-	Mounts []string `json:"mountpoints"`
+type xatoms struct {
+	wmProtocols xproto.Atom
+	wmDelete    xproto.Atom
+	wmName      xproto.Atom
+	netWmName   xproto.Atom
+	utf8        xproto.Atom
+	str         xproto.Atom
+	clipboard   xproto.Atom
+	atom        xproto.Atom
 }
 
-type diskInfo struct {
-	Name     string          `json:"name"`
-	Path     string          `json:"path"`
-	Type     string          `json:"type"`
-	Size     uint64          `json:"size"`
-	Model    string          `json:"model"`
-	FSType   string          `json:"fstype"`
-	Mounts   []string        `json:"mountpoints"`
-	Children []partitionInfo `json:"children"`
+type progState struct {
+	stageName string
+	frac      float64
+	overall   float64
+	log       string
 }
 
-type lsblkResult struct {
-	Blockdevices []diskInfo `json:"blockdevices"`
+type modal struct {
+	kind       int
+	title      string
+	msg        string
+	okText     string
+	cancelText string
+	danger     bool
+	err        bool
+	onOK       func()
+	onCancel   func()
+	start      time.Time
 }
 
-type imageHeader struct {
-	Format     string `json:"format"`
-	Version    int    `json:"version"`
-	SourceDisk string `json:"source_disk"`
-	DiskBytes  uint64 `json:"disk_bytes"`
-	Partitions []struct {
-		Path   string `json:"path"`
-		FSType string `json:"fstype"`
-		PartN  int    `json:"partn"`
-	} `json:"partitions"`
+type browser struct {
+	win      xproto.Window
+	gc       xproto.Gcontext
+	pix      xproto.Pixmap
+	dir      string
+	entries  []fileEntry
+	scroll   int
+	selected int
+	pathE    entry
+	nameE    entry
+	errMsg   string
 }
 
-type fileEntry struct {
-	name string
-	path string
-	dir  bool
-	size int64
-}
+type App struct {
+	conn  *xgb.Conn
+	scr   *xproto.ScreenInfo
+	atoms xatoms
 
-type guiTheme struct {
-	fyne.Theme
-}
+	minKC  xproto.Keycode
+	keymap []xproto.Keysym
+	kcols  int
 
-func (t guiTheme) Size(n fyne.ThemeSizeName) float32 {
-	switch n {
-	case theme.SizeNameText:
-		return 15
-	case theme.SizeNameSubHeadingText:
-		return 17
-	case theme.SizeNameHeadingText:
-		return 23
-	case theme.SizeNamePadding:
-		return 5
-	case theme.SizeNameInnerPadding:
-		return 10
-	}
-	return t.Theme.Size(n)
-}
-
-type gui struct {
-	app fyne.App
-	win fyne.Window
+	winMain xproto.Window
+	gcMain  xproto.Gcontext
+	pixMain xproto.Pixmap
 
 	disks        []diskInfo
 	diskOptions  []string
 	selectedDisk int
+	ddOpen       bool
 
-	diskSelect *widget.Select
-	pathEntry  *widget.Entry
-	hint       *widget.Label
-	refreshBtn *widget.Button
-	backupBtn  *widget.Button
-	restoreBtn *widget.Button
-	browseBtn  *widget.Button
+	pathE      entry
+	focusField int // 0 无 1 主窗口镜像路径 2 文件选择窗路径 3 文件选择窗文件名
+	hint       string
 
-	running   bool
-	browseWin fyne.Window
+	browse *browser
+	modal  *modal
+
+	running    bool
+	opCanceled bool
+	prog       progState
+
+	ui          chan func()
+	evCh        chan evMsg
+	dirtyMain   bool
+	dirtyBrowse bool
+
+	clipboard  string
+	pasteWin   xproto.Window
+	pasteField int
+	clipProp   xproto.Atom
+}
+
+type evMsg struct {
+	ev  xgb.Event
+	err error
+}
+
+func le32(v uint32) []byte {
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b, v)
+	return b
+}
+
+func intern(conn *xgb.Conn, name string) xproto.Atom {
+	r, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
+	if err != nil || r == nil {
+		return 0
+	}
+	return r.Atom
 }
 
 func main() {
-	g := &gui{selectedDisk: -1}
-	g.app = app.NewWithID("dimg.gui")
-	g.app.Settings().SetTheme(guiTheme{Theme: theme.DarkTheme()})
-	g.win = g.app.NewWindow(appTitle)
-	g.win.Resize(fyne.NewSize(700, 460))
-	g.win.SetMaster()
-	g.buildUI()
-	g.loadDisks()
-	g.updateHint()
-	g.win.CenterOnScreen()
-	g.win.ShowAndRun()
+	if err := initFonts(); err != nil {
+		fmt.Fprintln(os.Stderr, "字体初始化失败:", err)
+		os.Exit(1)
+	}
+	conn, err := xgb.NewConn()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "连接 X11 失败:", err)
+		os.Exit(1)
+	}
+	setup := xproto.Setup(conn)
+	a := &App{
+		conn:         conn,
+		scr:          setup.DefaultScreen(conn),
+		selectedDisk: -1,
+		ui:           make(chan func(), 512),
+		evCh:         make(chan evMsg, 128),
+		clipProp:     intern(conn, "_DIMG_PASTE"),
+	}
+	a.atoms.wmProtocols = intern(conn, "WM_PROTOCOLS")
+	a.atoms.wmDelete = intern(conn, "WM_DELETE_WINDOW")
+	a.atoms.wmName = intern(conn, "WM_NAME")
+	a.atoms.netWmName = intern(conn, "_NET_WM_NAME")
+	a.atoms.utf8 = intern(conn, "UTF8_STRING")
+	a.atoms.str = intern(conn, "STRING")
+	a.atoms.clipboard = intern(conn, "CLIPBOARD")
+	a.atoms.atom = intern(conn, "ATOM")
+
+	// 键盘映射
+	a.minKC = setup.MinKeycode
+	count := byte(setup.MaxKeycode - setup.MinKeycode + 1)
+	if km, err := xproto.GetKeyboardMapping(conn, a.minKC, count).Reply(); err == nil && km != nil {
+		a.kcols = int(km.KeysymsPerKeycode)
+		a.keymap = km.Keysyms
+	}
+
+	a.winMain, a.gcMain, a.pixMain = a.newWindow(mainW, mainH, appTitle)
+	a.focusField = 1
+	xproto.MapWindowChecked(conn, a.winMain)
+
+	if err := a.loadDisks(); err != nil {
+		a.showErr("读取磁盘失败", err.Error())
+	}
+	a.updateHint()
+	a.dirtyMain = true
+
+	go func() {
+		for {
+			ev, err := conn.WaitForEvent()
+			if err != nil {
+				a.evCh <- evMsg{err: err}
+				return
+			}
+			a.evCh <- evMsg{ev: ev}
+		}
+	}()
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case m := <-a.evCh:
+			if m.err != nil {
+				return
+			}
+			if m.ev != nil && a.handleEvent(m.ev) {
+				return
+			}
+		case fn := <-a.ui:
+			fn()
+		case <-ticker.C:
+			if a.running && a.modal != nil && a.modal.kind == mProgress {
+				a.dirtyMain = true
+			}
+		}
+		if a.dirtyMain && a.winMain != 0 {
+			a.renderMain()
+			a.dirtyMain = false
+		}
+		if a.dirtyBrowse && a.browse != nil {
+			a.renderBrowse()
+			a.dirtyBrowse = false
+		}
+	}
 }
 
-func (g *gui) buildUI() {
-	title := widget.NewLabelWithStyle(appTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	title.Wrapping = fyne.TextWrapOff
-	sub := widget.NewLabel("先选择要操作的磁盘，再填写或浏览选择镜像路径")
-	header := container.NewVBox(title, sub)
+func (a *App) newWindow(w, h int, title string) (xproto.Window, xproto.Gcontext, xproto.Pixmap) {
+	fatal := func(what string, err error) {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", what, err)
+		os.Exit(1)
+	}
+	win, err := xproto.NewWindowId(a.conn)
+	if err != nil {
+		fatal("NewWindowId", err)
+	}
+	mask := uint32(xproto.EventMaskKeyPress | xproto.EventMaskButtonPress |
+		xproto.EventMaskButtonRelease | xproto.EventMaskPointerMotion |
+		xproto.EventMaskExposure | xproto.EventMaskStructureNotify |
+		xproto.EventMaskFocusChange | xproto.EventMaskPropertyChange)
+	if err := xproto.CreateWindowChecked(a.conn, byte(a.scr.RootDepth), win, a.scr.Root, 0, 0,
+		uint16(w), uint16(h), 0, xproto.WindowClassInputOutput, a.scr.RootVisual,
+		xproto.CwBackPixel|xproto.CwEventMask, []uint32{0x1e1f22, mask}).Check(); err != nil {
+		fatal("CreateWindow", err)
+	}
+	tb := []byte(title)
+	xproto.ChangeProperty(a.conn, xproto.PropModeReplace, win, a.atoms.netWmName, a.atoms.utf8, 8, uint32(len(tb)), tb)
+	xproto.ChangeProperty(a.conn, xproto.PropModeReplace, win, a.atoms.wmName, a.atoms.str, 8, uint32(len(tb)), tb)
+	// WM_DELETE_WINDOW
+	xproto.ChangeProperty(a.conn, xproto.PropModeReplace, win, a.atoms.wmProtocols, a.atoms.atom, 32, 1, le32(uint32(a.atoms.wmDelete)))
 
-	// 磁盘下拉框（刷新按钮放在下拉框右侧，与浏览按钮同宽同高，保证两行完全对齐）
-	g.refreshBtn = widget.NewButtonWithIcon("刷新", theme.ViewRefreshIcon(), g.onRefresh)
-	g.diskSelect = widget.NewSelect(nil, g.onDiskChanged)
-	g.diskSelect.PlaceHolder = "请选择磁盘"
-	diskBtn := container.NewGridWrap(fyne.NewSize(94, rowHeight), container.NewStack(g.refreshBtn))
-	diskRow := labeledRow("选择磁盘", container.NewBorder(nil, nil, nil, diskBtn, g.diskSelect))
+	gc, err := xproto.NewGcontextId(a.conn)
+	if err != nil {
+		fatal("NewGcontextId", err)
+	}
+	if err := xproto.CreateGCChecked(a.conn, gc, xproto.Drawable(win), 0, nil).Check(); err != nil {
+		fatal("CreateGC", err)
+	}
+	pix, err := xproto.NewPixmapId(a.conn)
+	if err != nil {
+		fatal("NewPixmapId", err)
+	}
+	if err := xproto.CreatePixmapChecked(a.conn, byte(a.scr.RootDepth), pix, xproto.Drawable(a.scr.Root),
+		uint16(w), uint16(h)).Check(); err != nil {
+		fatal("CreatePixmap", err)
+	}
+	return win, gc, pix
+}
 
-	// 镜像路径：可手动输入/粘贴，也可点“浏览...”弹出文件选择框
-	g.pathEntry = widget.NewEntry()
-	g.pathEntry.PlaceHolder = "例如 /mnt/disk/sda.dimg，可直接粘贴路径"
-	g.pathEntry.OnChanged = func(string) { g.updateHint() }
-	g.pathEntry.OnSubmitted = func(string) { g.updateHint() }
-	g.browseBtn = widget.NewButtonWithIcon("浏览...", theme.FolderOpenIcon(), g.openBrowse)
-	pathBtn := container.NewGridWrap(fyne.NewSize(94, rowHeight), container.NewStack(g.browseBtn))
-	pathRow := labeledRow("镜像路径", container.NewBorder(nil, nil, nil, pathBtn, g.pathEntry))
+func (a *App) present(win xproto.Window, pix xproto.Pixmap, gc xproto.Gcontext, c *canvas) {
+	data := make([]byte, c.w*c.h*4)
+	pixSrc := c.img.Pix
+	for i := 0; i < len(data); i += 4 {
+		data[i] = pixSrc[i+2]
+		data[i+1] = pixSrc[i+1]
+		data[i+2] = pixSrc[i]
+		data[i+3] = 0
+	}
+	// X11 单个请求上限约 256KB，整窗图像需按行拆成多条 PutImage
+	rowBytes := c.w * 4
+	rows := (200 * 1024) / rowBytes
+	if rows < 1 {
+		rows = 1
+	}
+	for y := 0; y < c.h; y += rows {
+		h := rows
+		if y+h > c.h {
+			h = c.h - y
+		}
+		part := data[y*rowBytes : (y+h)*rowBytes]
+		if err := xproto.PutImageChecked(a.conn, xproto.ImageFormatZPixmap, xproto.Drawable(pix), gc,
+			uint16(c.w), uint16(h), 0, int16(y), 0, byte(a.scr.RootDepth), part).Check(); err != nil {
+			fmt.Fprintln(os.Stderr, "putimage:", err)
+		}
+	}
+	if err := xproto.CopyAreaChecked(a.conn, xproto.Drawable(pix), xproto.Drawable(win), gc,
+		0, 0, 0, 0, uint16(c.w), uint16(c.h)).Check(); err != nil {
+		fmt.Fprintln(os.Stderr, "copyarea:", err)
+	}
+}
 
-	g.hint = widget.NewLabel("")
-	g.hint.Truncation = fyne.TextTruncateEllipsis
+func (a *App) keysym(kc xproto.Keycode, shift bool) xproto.Keysym {
+	if a.kcols == 0 {
+		return 0
+	}
+	idx := int(kc) - int(a.minKC)
+	if idx < 0 {
+		return 0
+	}
+	off := idx * a.kcols
+	if off+a.kcols > len(a.keymap) {
+		return 0
+	}
+	col := 0
+	if shift && a.kcols > 1 {
+		col = 1
+	}
+	return a.keymap[off+col]
+}
 
-	g.restoreBtn = widget.NewButtonWithIcon("从镜像恢复", theme.DownloadIcon(), g.onRestore)
-	g.restoreBtn.Importance = widget.DangerImportance
-	g.backupBtn = widget.NewButtonWithIcon("备份到镜像", theme.UploadIcon(), g.onBackup)
-	g.backupBtn.Importance = widget.HighImportance
-	buttons := container.NewHBox(
-		layout.NewSpacer(),
-		container.NewGridWrap(fyne.NewSize(190, 46), g.restoreBtn),
-		container.NewGridWrap(fyne.NewSize(190, 46), g.backupBtn),
-	)
+func (a *App) handleEvent(ev xgb.Event) bool {
+	switch e := ev.(type) {
+	case xproto.ExposeEvent:
+		if e.Window == a.winMain {
+			a.dirtyMain = true
+		} else if a.browse != nil && e.Window == a.browse.win {
+			a.dirtyBrowse = true
+		}
+	case xproto.MapNotifyEvent:
+		if e.Window == a.winMain || (a.browse != nil && e.Window == a.browse.win) {
+			_ = xproto.SetInputFocusChecked(a.conn, 2, e.Window, xproto.TimeCurrentTime).Check()
+		}
+	case xproto.ButtonPressEvent:
+		a.handleButton(e)
+	case xproto.KeyPressEvent:
+		a.handleKey(e)
+	case xproto.ClientMessageEvent:
+		if e.Type == a.atoms.wmProtocols && len(e.Data.Data32) > 0 &&
+			e.Data.Data32[0] == uint32(a.atoms.wmDelete) {
+			if e.Window == a.winMain {
+				if a.running {
+					return false
+				}
+				return true
+			}
+			if a.browse != nil && e.Window == a.browse.win {
+				a.closeBrowse()
+			}
+		}
+	case xproto.SelectionNotifyEvent:
+		a.handleSelectionNotify(e)
+	case xproto.SelectionRequestEvent:
+		a.handleSelectionRequest(e)
+	}
+	return false
+}
 
-	body := container.NewVBox(
-		layout.NewSpacer(),
-		diskRow,
-		pathRow,
-		g.hint,
-		layout.NewSpacer(),
-	)
-	content := container.NewBorder(
-		container.NewVBox(header, widget.NewSeparator()),
-		container.NewVBox(widget.NewSeparator(), buttons),
-		nil, nil,
-		container.NewPadded(body),
-	)
-	g.win.SetContent(content)
-	g.win.SetCloseIntercept(func() {
-		if g.running {
+func (a *App) handleButton(e xproto.ButtonPressEvent) {
+	x, y := int(e.EventX), int(e.EventY)
+	if e.Event == a.winMain {
+		_ = xproto.SetInputFocusChecked(a.conn, 2, a.winMain, xproto.TimeCurrentTime)
+		a.mainClick(x, y, e.Detail)
+	} else if a.browse != nil && e.Event == a.browse.win {
+		_ = xproto.SetInputFocusChecked(a.conn, 2, a.browse.win, xproto.TimeCurrentTime)
+		a.browseClick(x, y, e.Detail)
+	}
+}
+
+func (a *App) mainClick(x, y int, btn xproto.Button) {
+	if a.modal != nil {
+		if btn == 1 {
+			a.modalClick(x, y)
+		}
+		return
+	}
+	if a.ddOpen {
+		itemH := 38
+		listY := rSelect.y + rSelect.h + 2
+		if rSelect.hit(x, y) {
+			a.ddOpen = false
+			a.dirtyMain = true
 			return
 		}
-		g.win.Close()
-	})
-}
-
-func labeledRow(label string, control fyne.CanvasObject) fyne.CanvasObject {
-	lbl := container.NewVBox(layout.NewSpacer(), widget.NewLabel(label), layout.NewSpacer())
-	return container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(90, rowHeight), lbl), nil, control)
-}
-
-// ---------- 数据加载 ----------
-
-func (g *gui) onRefresh() {
-	g.loadDisks()
-	g.updateHint()
-}
-
-func (g *gui) loadDisks() {
-	out, err := exec.Command("lsblk", "-J", "-b", "-o",
-		"NAME,PATH,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINTS,PARTN,PKNAME,MODEL").Output()
-	if err != nil {
-		dialog.ShowError(fmt.Errorf("读取磁盘列表失败: %v", err), g.win)
+		if x >= rSelect.x && x < rSelect.x+rSelect.w && y >= listY+2 {
+			idx := (y - (listY + 2)) / itemH
+			if idx >= 0 && idx < len(a.diskOptions) {
+				a.selectedDisk = idx
+				a.ddOpen = false
+				a.updateHint()
+				a.dirtyMain = true
+				return
+			}
+		}
+		a.ddOpen = false
+		a.dirtyMain = true
 		return
 	}
-	var res lsblkResult
-	if err := json.Unmarshal(out, &res); err != nil {
-		dialog.ShowError(fmt.Errorf("解析磁盘列表失败: %v", err), g.win)
+	if btn != 1 {
 		return
+	}
+	switch {
+	case rRefresh.hit(x, y):
+		if a.running {
+			return
+		}
+		a.onRefresh()
+	case rSelect.hit(x, y):
+		if a.running {
+			return
+		}
+		a.ddOpen = true
+		a.dirtyMain = true
+	case rPath.hit(x, y):
+		a.focusField = 1
+		a.pathE.caretFromX(15, rPath.x+10, x)
+		a.dirtyMain = true
+	case rBrowse.hit(x, y):
+		if a.running {
+			return
+		}
+		a.openBrowse()
+	case rRestore.hit(x, y):
+		if a.running {
+			return
+		}
+		a.onRestore()
+	case rBackup.hit(x, y):
+		if a.running {
+			return
+		}
+		a.onBackup()
+	default:
+		if a.focusField == 1 {
+			a.focusField = 0
+			a.dirtyMain = true
+		}
+	}
+}
+
+func (a *App) modalClick(x, y int) {
+	m := a.modal
+	if m == nil {
+		return
+	}
+	g := a.layoutModal(m)
+	for i, b := range g.btns {
+		if !b.r.hit(x, y) {
+			continue
+		}
+		switch m.kind {
+		case mInfo:
+			a.modal = nil
+			a.dirtyMain = true
+		case mConfirm:
+			a.modal = nil
+			a.dirtyMain = true
+			if i == 1 && m.onOK != nil {
+				m.onOK()
+			}
+		case mProgress:
+			if m.onCancel != nil {
+				m.onCancel()
+			}
+		}
+		return
+	}
+}
+
+func (a *App) handleKey(e xproto.KeyPressEvent) {
+	shift := e.State&xproto.KeyButMaskShift != 0
+	ctrl := e.State&xproto.KeyButMaskControl != 0
+	ks := a.keysym(e.Detail, shift)
+	if e.Event == a.winMain {
+		if a.modal != nil {
+			switch ks {
+			case ksEscape:
+				if a.modal.kind == mInfo || a.modal.kind == mConfirm {
+					a.modal = nil
+					a.dirtyMain = true
+				}
+			case ksReturn, ksKPEnter:
+				m := a.modal
+				switch m.kind {
+				case mInfo:
+					a.modal = nil
+					a.dirtyMain = true
+				case mConfirm:
+					a.modal = nil
+					a.dirtyMain = true
+					if m.onOK != nil {
+						m.onOK()
+					}
+				}
+			}
+			return
+		}
+		if a.focusField != 1 {
+			return
+		}
+		act := a.pathE.key(ks, ctrl, shift)
+		a.mainEntryAction(act)
+		return
+	}
+	if a.browse != nil && e.Event == a.browse.win {
+		b := a.browse
+		var target *entry
+		field := 0
+		switch a.focusField {
+		case 2:
+			target = &b.pathE
+			field = 2
+		case 3:
+			target = &b.nameE
+			field = 3
+		default:
+			return
+		}
+		act := target.key(ks, ctrl, shift)
+		switch act {
+		case "paste":
+			a.requestPaste(b.win, field)
+		case "copy":
+			if s := target.selString(); s != "" {
+				a.setClipboard(b.win, s)
+			}
+		case "cut":
+			if s := target.selString(); s != "" {
+				a.setClipboard(b.win, s)
+				target.insert("")
+				a.dirtyBrowse = true
+			}
+		case "submit":
+			if field == 2 {
+				a.browseNavigate(strings.TrimSpace(b.pathE.text))
+			} else {
+				a.browseConfirm()
+			}
+		case "tab":
+			if field == 2 {
+				a.focusField = 3
+			} else {
+				a.focusField = 2
+			}
+			a.dirtyBrowse = true
+		case "esc":
+			a.closeBrowse()
+		default:
+			a.dirtyBrowse = true
+		}
+	}
+}
+
+func (a *App) mainEntryAction(act string) {
+	switch act {
+	case "paste":
+		a.requestPaste(a.winMain, 1)
+	case "copy":
+		if s := a.pathE.selString(); s != "" {
+			a.setClipboard(a.winMain, s)
+		}
+	case "cut":
+		if s := a.pathE.selString(); s != "" {
+			a.setClipboard(a.winMain, s)
+			a.pathE.insert("")
+			a.updateHint()
+			a.dirtyMain = true
+		}
+	case "submit":
+		a.updateHint()
+		a.dirtyMain = true
+	case "esc":
+		a.focusField = 0
+		a.dirtyMain = true
+	case "edit":
+		a.updateHint()
+		a.dirtyMain = true
+	case "move":
+		a.dirtyMain = true
+	}
+}
+
+// ---------- 剪贴板 ----------
+
+func (a *App) requestPaste(win xproto.Window, field int) {
+	a.pasteWin = win
+	a.pasteField = field
+	xproto.ConvertSelection(a.conn, win, a.atoms.clipboard, a.atoms.utf8, a.clipProp, xproto.TimeCurrentTime)
+}
+
+func (a *App) setClipboard(win xproto.Window, text string) {
+	a.clipboard = text
+	_ = xproto.SetSelectionOwnerChecked(a.conn, win, a.atoms.clipboard, xproto.TimeCurrentTime).Check()
+}
+
+func (a *App) handleSelectionNotify(e xproto.SelectionNotifyEvent) {
+	if e.Property == 0 {
+		return
+	}
+	r, err := xproto.GetProperty(a.conn, true, e.Requestor, e.Property, 0, 0, 1024*1024).Reply()
+	if err != nil || r == nil || len(r.Value) == 0 {
+		return
+	}
+	text := strings.TrimSpace(string(r.Value))
+	if text == "" {
+		return
+	}
+	switch a.pasteField {
+	case 1:
+		a.pathE.insert(text)
+		a.focusField = 1
+		a.updateHint()
+		a.dirtyMain = true
+	case 2:
+		if a.browse != nil && e.Requestor == a.browse.win {
+			a.browse.pathE.insert(text)
+			a.dirtyBrowse = true
+		}
+	case 3:
+		if a.browse != nil && e.Requestor == a.browse.win {
+			a.browse.nameE.insert(text)
+			a.dirtyBrowse = true
+		}
+	}
+}
+
+func (a *App) handleSelectionRequest(e xproto.SelectionRequestEvent) {
+	if e.Selection != a.atoms.clipboard {
+		return
+	}
+	prop := e.Property
+	if prop == 0 {
+		prop = e.Target
+	}
+	ok := false
+	if e.Target == a.atoms.utf8 || e.Target == a.atoms.str {
+		b := []byte(a.clipboard)
+		xproto.ChangeProperty(a.conn, xproto.PropModeReplace, e.Requestor, prop, e.Target, 8, uint32(len(b)), b)
+		ok = true
+	}
+	notifyProp := prop
+	if !ok {
+		notifyProp = 0
+	}
+	ev := xproto.SelectionNotifyEvent{
+		Time:      e.Time,
+		Requestor: e.Requestor,
+		Selection: e.Selection,
+		Target:    e.Target,
+		Property:  notifyProp,
+	}
+	xproto.SendEvent(a.conn, false, e.Requestor, xproto.EventMaskNoEvent, string(ev.Bytes()))
+}
+
+// ---------- 磁盘/提示 ----------
+
+func (a *App) loadDisks() error {
+	disks, err := listDisks()
+	if err != nil {
+		return err
 	}
 	prevPath := ""
-	if g.selectedDisk >= 0 && g.selectedDisk < len(g.disks) {
-		prevPath = g.disks[g.selectedDisk].Path
+	if a.selectedDisk >= 0 && a.selectedDisk < len(a.disks) {
+		prevPath = a.disks[a.selectedDisk].Path
 	}
-	var disks []diskInfo
-	var opts []string
-	for _, d := range res.Blockdevices {
-		if d.Type != "disk" || d.Size == 0 {
-			continue
-		}
-		if strings.HasPrefix(d.Name, "loop") || strings.HasPrefix(d.Name, "ram") {
-			continue
-		}
-		disks = append(disks, d)
-		opts = append(opts, d.display())
+	a.disks = disks
+	a.diskOptions = a.diskOptions[:0]
+	for _, d := range disks {
+		a.diskOptions = append(a.diskOptions, d.display())
 	}
-	g.disks = disks
-	g.diskOptions = opts
-	g.selectedDisk = -1
-	sel := ""
+	a.selectedDisk = -1
 	if prevPath != "" {
 		for i, d := range disks {
 			if d.Path == prevPath {
-				g.selectedDisk = i
-				sel = opts[i]
+				a.selectedDisk = i
 				break
 			}
 		}
 	}
-	g.diskSelect.Options = opts
-	g.diskSelect.Refresh()
-	if g.selectedDisk >= 0 {
-		g.diskSelect.SetSelected(sel)
-	} else {
-		g.diskSelect.ClearSelected()
-	}
-	g.updateHint()
+	a.ddOpen = false
+	a.updateHint()
+	return nil
 }
 
-func (g *gui) onDiskChanged(s string) {
-	for i, o := range g.diskOptions {
-		if o == s {
-			g.selectedDisk = i
-			break
-		}
+func (a *App) onRefresh() {
+	if err := a.loadDisks(); err != nil {
+		a.showErr("读取磁盘失败", err.Error())
+		return
 	}
-	g.updateHint()
+	a.dirtyMain = true
 }
 
-func (g *gui) currentDisk() (diskInfo, bool) {
-	if g.selectedDisk < 0 || g.selectedDisk >= len(g.disks) {
+func (a *App) currentDisk() (diskInfo, bool) {
+	if a.selectedDisk < 0 || a.selectedDisk >= len(a.disks) {
 		return diskInfo{}, false
 	}
-	return g.disks[g.selectedDisk], true
+	return a.disks[a.selectedDisk], true
 }
 
-func (g *gui) defaultBackupPath(d diskInfo) string {
-	return filepath.Join(defaultDir(), defaultImageName(d))
-}
-
-func defaultImageName(d diskInfo) string {
-	dev := strings.TrimPrefix(d.Path, "/dev/")
-	dev = strings.ReplaceAll(dev, "/", "_")
-	return fmt.Sprintf("%s_%s%s", dev, time.Now().Format("20060102-150405"), imgSuffix)
-}
-
-func defaultDir() string {
-	return "/"
-}
-
-func (g *gui) updateHint() {
-	if g.running {
+func (a *App) updateHint() {
+	if a.running {
 		return
 	}
-	d, hasDisk := g.currentDisk()
-	p := strings.TrimSpace(g.pathEntry.Text)
+	d, hasDisk := a.currentDisk()
+	p := strings.TrimSpace(a.pathE.text)
 	switch {
 	case !hasDisk && p == "":
-		g.hint.SetText("请选择磁盘，并填写或浏览选择镜像路径（.dimg）")
+		a.hint = "请选择磁盘，并填写或浏览选择镜像路径（.dimg）"
 	case !hasDisk:
-		g.hint.SetText("请选择要操作的磁盘")
+		a.hint = "请选择要操作的磁盘"
 	case p == "":
-		g.hint.SetText("请填写或浏览选择镜像路径（.dimg）")
+		a.hint = "请填写或浏览选择镜像路径（.dimg）"
 	default:
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			g.hint.SetText(fmt.Sprintf("恢复模式：用镜像 %s 恢复到 %s（%s）", filepath.Base(p), d.Path, fmtSize(d.Size)))
+			a.hint = fmt.Sprintf("恢复模式：用镜像 %s 恢复到 %s（%s）", filepath.Base(p), d.Path, fmtSize(d.Size))
 		} else if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-			g.hint.SetText(fmt.Sprintf("备份模式：把 %s（%s）备份为 %s", d.Path, fmtSize(d.Size), filepath.Join(p, defaultImageName(d))))
+			a.hint = fmt.Sprintf("备份模式：把 %s（%s）备份为 %s", d.Path, fmtSize(d.Size), filepath.Join(p, defaultImageName(d)))
 		} else {
-			g.hint.SetText(fmt.Sprintf("备份模式：把 %s（%s）备份到 %s", d.Path, fmtSize(d.Size), p))
+			a.hint = fmt.Sprintf("备份模式：把 %s（%s）备份到 %s", d.Path, fmtSize(d.Size), p)
 		}
 	}
 }
 
-func (d diskInfo) mountedList() []string {
-	var ms []string
-	for _, m := range d.Mounts {
-		if m != "" {
-			ms = append(ms, m)
-		}
-	}
-	for _, p := range d.Children {
-		for _, m := range p.Mounts {
-			if m != "" {
-				ms = append(ms, p.Path+" "+m)
-			}
-		}
-	}
-	return ms
+// ---------- 提示弹窗 ----------
+
+func (a *App) showInfo(title, msg string) {
+	a.modal = &modal{kind: mInfo, title: title, msg: msg, okText: "确定"}
+	a.dirtyMain = true
 }
 
-func (d diskInfo) display() string {
-	parts := []string{d.Path}
-	if m := strings.TrimSpace(d.Model); m != "" {
-		parts = append(parts, m)
-	}
-	parts = append(parts, fmtSize(d.Size), fmt.Sprintf("%d 个分区", len(d.Children)))
-	if len(d.mountedList()) > 0 {
-		parts = append(parts, "已挂载")
-	} else {
-		parts = append(parts, "未挂载")
-	}
-	return strings.Join(parts, " · ")
+func (a *App) showErr(title, msg string) {
+	a.modal = &modal{kind: mInfo, title: title, msg: msg, okText: "确定", err: true}
+	a.dirtyMain = true
 }
 
-// ---------- 文件选择框（路径可编辑/粘贴） ----------
+// ---------- 文件选择窗口 ----------
 
-type browser struct {
-	g         *gui
-	dir       string
-	entries   []fileEntry
-	pathEntry *widget.Entry
-	nameEntry *widget.Entry
-	errLabel  *widget.Label
-	list      *widget.List
-	win       fyne.Window
-}
-
-func (g *gui) openBrowse() {
-	if g.browseWin != nil {
-		g.browseWin.RequestFocus()
+func (a *App) openBrowse() {
+	if a.browse != nil {
+		_ = xproto.SetInputFocusChecked(a.conn, 2, a.browse.win, xproto.TimeCurrentTime)
+		a.dirtyBrowse = true
 		return
 	}
-	start := strings.TrimSpace(g.pathEntry.Text)
-	dir := defaultDir()
+	start := strings.TrimSpace(a.pathE.text)
+	dir := "/"
 	fileName := ""
 	if start != "" {
 		if fi, err := os.Stat(start); err == nil {
@@ -376,159 +744,111 @@ func (g *gui) openBrowse() {
 		}
 	}
 	if fileName == "" {
-		if d, ok := g.currentDisk(); ok {
+		if d, ok := a.currentDisk(); ok {
 			fileName = defaultImageName(d)
 		} else {
 			fileName = "backup.dimg"
 		}
 	}
-	b := &browser{g: g, dir: dir}
-	b.show(fileName)
+	win, gc, pix := a.newWindow(browseW, browseH, "选择镜像文件或保存位置")
+	b := &browser{win: win, gc: gc, pix: pix, dir: dir}
+	b.pathE.set(dir)
+	b.nameE.set(fileName)
+	a.browse = b
+	a.focusField = 2
+	a.goDir(dir)
+	_ = xproto.MapWindowChecked(a.conn, win).Check()
+	a.dirtyBrowse = true
 }
 
-func (b *browser) show(fileName string) {
-	b.pathEntry = widget.NewEntry()
-	b.pathEntry.SetText(b.dir)
-	b.pathEntry.PlaceHolder = "路径（可输入或粘贴，回车跳转）"
-	b.pathEntry.OnSubmitted = func(s string) { b.navigate(strings.TrimSpace(s)) }
-
-	b.errLabel = widget.NewLabel("")
-	b.errLabel.Truncation = fyne.TextTruncateEllipsis
-	b.errLabel.Hide()
-
-	b.list = widget.NewList(
-		func() int { return len(b.entries) },
-		func() fyne.CanvasObject { return widget.NewLabel("") },
-		func(id widget.ListItemID, o fyne.CanvasObject) {
-			if id < 0 || id >= len(b.entries) {
-				return
-			}
-			e := b.entries[id]
-			lbl := o.(*widget.Label)
-			switch {
-			case e.name == "..":
-				lbl.SetText("↑ 上级目录")
-			case e.dir:
-				lbl.SetText("▸ " + e.name + "/")
-			default:
-				lbl.SetText("  " + e.name + "    (" + fmtSize(uint64(e.size)) + ")")
-			}
-		},
-	)
-	b.list.OnSelected = func(id widget.ListItemID) {
-		if id < 0 || id >= len(b.entries) {
-			return
-		}
-		e := b.entries[id]
-		if e.dir {
-			b.goDir(e.path)
-			return
-		}
-		b.setErr("")
-		b.nameEntry.SetText(e.name)
-	}
-
-	b.nameEntry = widget.NewEntry()
-	b.nameEntry.SetText(fileName)
-	b.nameEntry.PlaceHolder = "文件名，例如 sda.dimg"
-	b.nameEntry.OnSubmitted = func(string) { b.confirm() }
-	okBtn := widget.NewButton("确定", b.confirm)
-	okBtn.Importance = widget.HighImportance
-	cancelBtn := widget.NewButton("取消", b.close)
-	cancelGrid := container.NewGridWrap(fyne.NewSize(88, rowHeight), container.NewStack(cancelBtn))
-	okGrid := container.NewGridWrap(fyne.NewSize(88, rowHeight), container.NewStack(okBtn))
-	// 顶部只保留一行：路径 + 文件名 + 取消 + 确定，下方全部给目录列表
-	topRow := container.NewBorder(nil, nil, nil, container.NewHBox(cancelGrid, okGrid),
-		container.NewGridWithColumns(2, b.pathEntry, b.nameEntry))
-
-	body := container.NewBorder(
-		container.NewVBox(topRow, b.errLabel),
-		nil,
-		nil, nil,
-		b.list,
-	)
-
-	w := b.g.app.NewWindow("选择镜像文件或保存位置")
-	w.Resize(fyne.NewSize(780, 700))
-	b.win = w
-	b.g.browseWin = w
-	w.SetContent(container.NewPadded(body))
-	w.SetCloseIntercept(b.close)
-	b.goDir(b.dir)
-	w.CenterOnScreen()
-	w.Show()
-	w.RequestFocus()
-}
-
-func (b *browser) setErr(msg string) {
-	if msg == "" {
-		b.errLabel.SetText("")
-		b.errLabel.Hide()
+func (a *App) closeBrowse() {
+	b := a.browse
+	if b == nil {
 		return
 	}
-	b.errLabel.SetText(msg)
-	b.errLabel.Show()
-}
-
-func (b *browser) close() {
-	b.g.browseWin = nil
-	if b.win != nil {
-		w := b.win
-		b.win = nil
-		w.Close()
+	a.browse = nil
+	_ = xproto.DestroyWindowChecked(a.conn, b.win).Check()
+	xproto.FreePixmap(a.conn, b.pix)
+	xproto.FreeGC(a.conn, b.gc)
+	if a.focusField == 2 || a.focusField == 3 {
+		a.focusField = 1
 	}
+	a.dirtyMain = true
+	a.dirtyBrowse = false
 }
 
-func (b *browser) goDir(dir string) {
+func (a *App) goDir(dir string) {
+	b := a.browse
+	if b == nil {
+		return
+	}
 	if dir == "" {
 		dir = "/"
 	}
 	entries, err := readDirEntries(dir)
 	if err != nil {
-		b.setErr("无法打开目录: " + dir)
+		b.errMsg = "无法打开目录: " + dir
+		a.dirtyBrowse = true
 		return
 	}
 	b.dir = dir
 	b.entries = entries
-	b.pathEntry.SetText(dir)
-	b.setErr("")
-	b.list.UnselectAll()
-	b.list.Refresh()
+	b.scroll = 0
+	b.selected = -1
+	b.pathE.set(dir)
+	b.errMsg = ""
+	a.dirtyBrowse = true
 }
 
-func (b *browser) navigate(input string) {
+func (a *App) browseNavigate(input string) {
+	b := a.browse
+	if b == nil {
+		return
+	}
 	if input == "" {
-		b.setErr("请输入路径")
+		b.errMsg = "请输入路径"
+		a.dirtyBrowse = true
 		return
 	}
 	if fi, err := os.Stat(input); err == nil {
 		if fi.IsDir() {
-			b.goDir(input)
+			a.goDir(input)
 			return
 		}
-		// 指向已存在的文件：跳到其目录并选中文件名
-		b.goDir(filepath.Dir(input))
-		b.nameEntry.SetText(filepath.Base(input))
+		a.goDir(filepath.Dir(input))
+		if a.browse != nil {
+			a.browse.nameE.set(filepath.Base(input))
+		}
+		a.dirtyBrowse = true
 		return
 	}
-	// 不存在：若父目录存在且像是镜像文件路径，则当作新文件名
 	parent := filepath.Dir(input)
 	if pf, err := os.Stat(parent); err == nil && pf.IsDir() {
 		if strings.HasSuffix(strings.ToLower(input), imgSuffix) {
-			b.goDir(parent)
-			b.nameEntry.SetText(filepath.Base(input))
+			a.goDir(parent)
+			if a.browse != nil {
+				a.browse.nameE.set(filepath.Base(input))
+			}
+			a.dirtyBrowse = true
 			return
 		}
-		b.setErr("该目录下不存在文件: " + input)
+		b.errMsg = "该目录下不存在文件: " + input
+		a.dirtyBrowse = true
 		return
 	}
-	b.setErr("路径不存在: " + input)
+	b.errMsg = "路径不存在: " + input
+	a.dirtyBrowse = true
 }
 
-func (b *browser) confirm() {
-	name := strings.TrimSpace(b.nameEntry.Text)
+func (a *App) browseConfirm() {
+	b := a.browse
+	if b == nil {
+		return
+	}
+	name := strings.TrimSpace(b.nameE.text)
 	if name == "" {
-		b.setErr("请填写镜像文件名，例如 sda.dimg")
+		b.errMsg = "请填写镜像文件名，例如 sda.dimg"
+		a.dirtyBrowse = true
 		return
 	}
 	var full string
@@ -538,67 +858,95 @@ func (b *browser) confirm() {
 		full = filepath.Join(b.dir, name)
 	}
 	if fi, err := os.Stat(full); err == nil && fi.IsDir() {
-		b.setErr("这是目录，请填写镜像文件名")
+		b.errMsg = "这是目录，请填写镜像文件名"
+		a.dirtyBrowse = true
 		return
 	}
 	if pf, err := os.Stat(filepath.Dir(full)); err != nil || !pf.IsDir() {
-		b.setErr("目录不存在: " + filepath.Dir(full))
+		b.errMsg = "目录不存在: " + filepath.Dir(full)
+		a.dirtyBrowse = true
 		return
 	}
-	b.close()
-	b.g.pathEntry.SetText(full)
-	b.g.updateHint()
+	a.closeBrowse()
+	a.pathE.set(full)
+	a.focusField = 1
+	a.updateHint()
+	a.dirtyMain = true
 }
 
-func readDirEntries(dir string) ([]fileEntry, error) {
-	des, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
+func (a *App) browseClick(x, y int, btn xproto.Button) {
+	b := a.browse
+	if b == nil {
+		return
 	}
-	var dirs, files []fileEntry
-	for _, de := range des {
-		name := de.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		if de.IsDir() {
-			dirs = append(dirs, fileEntry{name: name, path: full, dir: true})
-			continue
-		}
-		if strings.HasSuffix(strings.ToLower(name), imgSuffix) {
-			var sz int64
-			if fi, e := de.Info(); e == nil {
-				sz = fi.Size()
+	if btn == 4 || btn == 5 {
+		list := browseListRect(b.errMsg)
+		if list.hit(x, y) {
+			if btn == 4 {
+				b.scroll--
+			} else {
+				b.scroll++
 			}
-			files = append(files, fileEntry{name: name, path: full, size: sz})
+			if b.scroll < 0 {
+				b.scroll = 0
+			}
+			a.dirtyBrowse = true
+		}
+		return
+	}
+	if btn != 1 {
+		return
+	}
+	switch {
+	case rBPath.hit(x, y):
+		a.focusField = 2
+		b.pathE.caretFromX(14, rBPath.x+10, x)
+	case rBName.hit(x, y):
+		a.focusField = 3
+		b.nameE.caretFromX(14, rBName.x+10, x)
+	case rBCancel.hit(x, y):
+		a.closeBrowse()
+		return
+	case rBOK.hit(x, y):
+		a.browseConfirm()
+		return
+	default:
+		list := browseListRect(b.errMsg)
+		if list.hit(x, y) {
+			rowH := 32
+			idx := b.scroll + (y-(list.y+4))/rowH
+			if idx >= 0 && idx < len(b.entries) {
+				e := b.entries[idx]
+				if e.dir {
+					a.goDir(e.path)
+					return
+				}
+				b.selected = idx
+				b.nameE.set(e.name)
+				b.errMsg = ""
+				a.focusField = 3
+				a.dirtyBrowse = true
+				return
+			}
 		}
 	}
-	sort.Slice(dirs, func(i, j int) bool { return strings.ToLower(dirs[i].name) < strings.ToLower(dirs[j].name) })
-	sort.Slice(files, func(i, j int) bool { return strings.ToLower(files[i].name) < strings.ToLower(files[j].name) })
-	var out []fileEntry
-	if dir != "/" {
-		out = append(out, fileEntry{name: "..", path: filepath.Dir(dir), dir: true})
-	}
-	out = append(out, dirs...)
-	out = append(out, files...)
-	return out, nil
+	a.dirtyBrowse = true
 }
 
-// ---------- 操作 ----------
+// ---------- 备份 / 恢复 ----------
 
-func (g *gui) onBackup() {
-	if g.running {
+func (a *App) onBackup() {
+	if a.running {
 		return
 	}
-	d, ok := g.currentDisk()
+	d, ok := a.currentDisk()
 	if !ok {
-		dialog.ShowInformation("提示", "请先在下拉框中选择磁盘", g.win)
+		a.showInfo("提示", "请先在下拉框中选择磁盘")
 		return
 	}
-	raw := strings.TrimSpace(g.pathEntry.Text)
+	raw := strings.TrimSpace(a.pathE.text)
 	if raw == "" {
-		dialog.ShowInformation("提示", "请填写镜像路径，或点击“浏览...”选择保存位置", g.win)
+		a.showInfo("提示", "请填写镜像路径，或点击“浏览...”选择保存位置")
 		return
 	}
 	target := raw
@@ -609,26 +957,26 @@ func (g *gui) onBackup() {
 		target += imgSuffix
 	}
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(defaultDir(), target)
+		target = filepath.Join("/", target)
 	}
 	if ms := d.mountedList(); len(ms) > 0 {
-		dialog.ShowError(fmt.Errorf("磁盘 %s 有分区仍处于挂载状态:\n%s\n\n请先卸载后再备份", d.Path, strings.Join(ms, "\n")), g.win)
+		a.showErr("无法备份", fmt.Sprintf("磁盘 %s 有分区仍处于挂载状态:\n%s\n\n请先卸载后再备份", d.Path, strings.Join(ms, "\n")))
 		return
 	}
 	exists := false
 	if fi, err := os.Stat(target); err == nil {
 		if fi.IsDir() {
-			dialog.ShowError(fmt.Errorf("目标路径是目录: %s", target), g.win)
+			a.showErr("无法备份", "目标路径是目录: "+target)
 			return
 		}
 		exists = true
 	}
-	pf, err := os.Stat(filepath.Dir(target))
-	if err != nil || !pf.IsDir() {
-		dialog.ShowError(fmt.Errorf("目录不存在: %s", filepath.Dir(target)), g.win)
+	if pf, err := os.Stat(filepath.Dir(target)); err != nil || !pf.IsDir() {
+		a.showErr("无法备份", "目录不存在: "+filepath.Dir(target))
 		return
 	}
-	g.pathEntry.SetText(target)
+	a.pathE.set(target)
+	a.updateHint()
 
 	msg := fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n\n备份过程请勿断电或拔出磁盘。",
 		d.Path, fmtSize(d.Size), len(d.Children), target)
@@ -636,90 +984,83 @@ func (g *gui) onBackup() {
 		msg = fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n\n目标镜像已存在，开始备份将覆盖它！\n备份过程请勿断电或拔出磁盘。",
 			d.Path, fmtSize(d.Size), len(d.Children), target)
 	}
-	dialog.NewCustomConfirm("确认备份", "开始备份", "取消", widget.NewLabel(msg), func(ok bool) {
-		if !ok {
-			return
-		}
-		if exists {
-			if err := os.Remove(target); err != nil {
-				dialog.ShowError(fmt.Errorf("无法覆盖已有文件: %v", err), g.win)
-				return
+	a.modal = &modal{
+		kind: mConfirm, title: "确认备份", msg: msg,
+		okText: "开始备份", cancelText: "取消",
+		onOK: func() {
+			if exists {
+				if err := os.Remove(target); err != nil {
+					a.showErr("无法覆盖已有文件", err.Error())
+					return
+				}
 			}
-		}
-		g.startOp("backup", d, target, nil)
-	}, g.win).Show()
+			a.startOp("backup", d, target, nil)
+		},
+	}
+	a.focusField = 0
+	a.dirtyMain = true
 }
 
-func (g *gui) onRestore() {
-	if g.running {
+func (a *App) onRestore() {
+	if a.running {
 		return
 	}
-	d, ok := g.currentDisk()
+	d, ok := a.currentDisk()
 	if !ok {
-		dialog.ShowInformation("提示", "请先在下拉框中选择磁盘", g.win)
+		a.showInfo("提示", "请先在下拉框中选择磁盘")
 		return
 	}
-	raw := strings.TrimSpace(g.pathEntry.Text)
+	raw := strings.TrimSpace(a.pathE.text)
 	if raw == "" {
-		dialog.ShowInformation("提示", "请填写镜像路径，或点击“浏览...”选择 .dimg 镜像文件", g.win)
+		a.showInfo("提示", "请填写镜像路径，或点击“浏览...”选择 .dimg 镜像文件")
 		return
 	}
 	path := raw
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(defaultDir(), path)
+		path = filepath.Join("/", path)
 	}
 	if fi, err := os.Stat(path); err != nil || fi.IsDir() {
-		dialog.ShowError(fmt.Errorf("镜像文件不存在: %s", path), g.win)
+		a.showErr("无法恢复", "镜像文件不存在: "+path)
 		return
 	}
 	h, err := readImageHeader(path)
 	if err != nil {
-		dialog.ShowError(err, g.win)
+		a.showErr("无法恢复", err.Error())
 		return
 	}
 	if ms := d.mountedList(); len(ms) > 0 {
-		dialog.ShowError(fmt.Errorf("目标磁盘 %s 有分区仍处于挂载状态:\n%s\n\n请先卸载后再恢复", d.Path, strings.Join(ms, "\n")), g.win)
+		a.showErr("无法恢复", fmt.Sprintf("目标磁盘 %s 有分区仍处于挂载状态:\n%s\n\n请先卸载后再恢复", d.Path, strings.Join(ms, "\n")))
 		return
 	}
 	if d.Size < h.DiskBytes {
-		dialog.ShowError(fmt.Errorf("目标盘容量不足：镜像需要 %s，目标盘只有 %s", fmtSize(h.DiskBytes), fmtSize(d.Size)), g.win)
+		a.showErr("无法恢复", fmt.Sprintf("目标盘容量不足：镜像需要 %s，目标盘只有 %s", fmtSize(h.DiskBytes), fmtSize(d.Size)))
 		return
 	}
 	msg := fmt.Sprintf("镜像文件: %s\n镜像源盘: %s (%s，%d 个分区)\n目标磁盘: %s (%s)\n\n警告：恢复将清空目标磁盘上的全部数据，且无法撤销！",
 		filepath.Base(path), h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions), d.Path, fmtSize(d.Size))
-	dialog.NewCustomConfirm("确认恢复", "确认恢复", "取消", widget.NewLabel(msg), func(ok bool) {
-		if ok {
-			g.startOp("restore", d, path, h)
-		}
-	}, g.win).Show()
-}
-
-func (g *gui) setBusy(busy bool) {
-	g.running = busy
-	if busy {
-		g.backupBtn.Disable()
-		g.restoreBtn.Disable()
-		g.refreshBtn.Disable()
-		g.diskSelect.Disable()
-		g.pathEntry.Disable()
-		g.browseBtn.Disable()
-	} else {
-		g.backupBtn.Enable()
-		g.restoreBtn.Enable()
-		g.refreshBtn.Enable()
-		g.diskSelect.Enable()
-		g.pathEntry.Enable()
-		g.browseBtn.Enable()
+	a.modal = &modal{
+		kind: mConfirm, title: "确认恢复", msg: msg,
+		okText: "确认恢复", cancelText: "取消", danger: true,
+		onOK: func() {
+			a.startOp("restore", d, path, h)
+		},
 	}
+	a.focusField = 0
+	a.dirtyMain = true
 }
 
-var pctRe = regexp.MustCompile(`Completed:\s*([0-9]+(?:\.[0-9]+)?)%`)
+func (a *App) post(fn func()) {
+	a.ui <- fn
+}
 
-func (g *gui) startOp(kind string, d diskInfo, path string, h *imageHeader) {
+func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 	cli, err := findCLI()
 	if err != nil {
-		dialog.ShowError(err, g.win)
+		a.showErr("无法启动", err.Error())
 		return
+	}
+	if a.browse != nil {
+		a.closeBrowse()
 	}
 	var args []string
 	totalStages := 1 + len(d.Children)
@@ -731,47 +1072,38 @@ func (g *gui) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 		args = []string{"restore", path, d.Path}
 		title = "正在恢复镜像到 " + d.Path
 	}
-
 	cmd := exec.Command(cli, args...)
 	cmd.Env = append(os.Environ(), "DIMG_VERBOSE=1")
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		dialog.ShowError(err, g.win)
+		a.showErr("无法启动", err.Error())
 		return
 	}
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	if kind == "restore" {
-		// 自动应答命令行的目标盘确认提示
 		cmd.Stdin = strings.NewReader(d.Path + "\n")
 	}
 	if err := cmd.Start(); err != nil {
 		pw.Close()
 		pr.Close()
-		dialog.ShowError(fmt.Errorf("启动失败: %v", err), g.win)
+		a.showErr("启动失败", err.Error())
 		return
 	}
 	pw.Close()
-	g.setBusy(true)
-
-	status := widget.NewLabel("准备中...")
-	status.Truncation = fyne.TextTruncateEllipsis
-	bar := widget.NewProgressBar()
-	bar.Min = 0
-	bar.Max = 100
-	logLabel := widget.NewLabel("")
-	logLabel.Truncation = fyne.TextTruncateEllipsis
-	body := container.NewVBox(status, bar, logLabel)
-	dlg := dialog.NewCustomWithoutButtons(title, body, g.win)
-	dlg.Resize(fyne.NewSize(620, 230))
-	dlg.SetButtons([]fyne.CanvasObject{widget.NewButton("取消", func() {
+	a.running = true
+	a.opCanceled = false
+	a.prog = progState{stageName: "准备中..."}
+	m := &modal{kind: mProgress, title: title, start: time.Now()}
+	m.onCancel = func() {
+		a.opCanceled = true
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-	})})
-	dlg.Show()
+	}
+	a.modal = m
+	a.dirtyMain = true
 
-	start := time.Now()
 	go func() {
 		defer pr.Close()
 		reader := bufio.NewReader(pr)
@@ -786,7 +1118,6 @@ func (g *gui) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 			if s == "" {
 				return
 			}
-			// 恢复时命令行会先输出 "输入目标磁盘路径以确认: "，没有换行，需剥离提示前缀
 			if i := strings.Index(s, "输入目标磁盘路径以确认:"); i >= 0 {
 				s = strings.TrimSpace(s[i+len("输入目标磁盘路径以确认:"):])
 				if s == "" {
@@ -809,8 +1140,8 @@ func (g *gui) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 					logLines = logLines[len(logLines)-4:]
 				}
 			}
-			if m := pctRe.FindStringSubmatch(s); m != nil {
-				if v, e := strconv.ParseFloat(m[1], 64); e == nil {
+			if m2 := pctRe.FindStringSubmatch(s); m2 != nil {
+				if v, e := strconv.ParseFloat(m2[1], 64); e == nil {
 					frac = v / 100.0
 				}
 			}
@@ -847,15 +1178,13 @@ func (g *gui) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 			if overall > 100 {
 				overall = 100
 			}
-			st := fmt.Sprintf("%s   已用时 %s", stageName, time.Since(start).Round(time.Second))
-			if frac > 0 {
-				st = fmt.Sprintf("%s  %.0f%%   已用时 %s", stageName, frac*100, time.Since(start).Round(time.Second))
-			}
 			lg := strings.Join(logLines, "  |  ")
-			fyne.Do(func() {
-				status.SetText(st)
-				bar.SetValue(overall)
-				logLabel.SetText(lg)
+			a.post(func() {
+				a.prog.stageName = stageName
+				a.prog.frac = frac
+				a.prog.overall = overall
+				a.prog.log = lg
+				a.dirtyMain = true
 			})
 		}
 		buf := make([]byte, 4096)
@@ -874,89 +1203,33 @@ func (g *gui) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 			}
 		}
 		werr := cmd.Wait()
-		elapsed := time.Since(start).Round(time.Second)
-		fyne.Do(func() {
-			dlg.Hide()
-			g.setBusy(false)
-			g.loadDisks()
-			g.updateHint()
-			if werr != nil {
-				msg := fmt.Sprintf("操作失败: %v", werr)
-				if len(logLines) > 0 {
-					msg += "\n\n最近输出:\n" + strings.Join(logLines, "\n")
-				}
-				dialog.NewCustom("操作失败", "确定", widget.NewLabel(msg), g.win).Show()
+		elapsed := time.Since(m.start).Round(time.Second)
+		finalLogs := append([]string(nil), logLines...)
+		a.post(func() {
+			a.modal = nil
+			a.running = false
+			a.dirtyMain = true
+			if err := a.loadDisks(); err != nil {
+				// 忽略刷新失败
+			}
+			a.updateHint()
+			if a.opCanceled {
+				a.showInfo("已取消", "操作已取消。")
 				return
 			}
-			var okMsg string
-			if kind == "backup" {
-				okMsg = fmt.Sprintf("备份完成\n\n镜像文件: %s\n用时: %s", path, elapsed)
-			} else {
-				okMsg = fmt.Sprintf("恢复完成\n\n目标磁盘: %s\n用时: %s\n\n请检查目标盘启动与数据是否正常。", d.Path, elapsed)
+			if werr != nil {
+				msg := fmt.Sprintf("操作失败: %v", werr)
+				if len(finalLogs) > 0 {
+					msg += "\n\n最近输出:\n" + strings.Join(finalLogs, "\n")
+				}
+				a.showErr("操作失败", msg)
+				return
 			}
-			dialog.NewCustom("完成", "确定", widget.NewLabel(okMsg), g.win).Show()
+			if kind == "backup" {
+				a.showInfo("完成", fmt.Sprintf("备份完成\n\n镜像文件: %s\n用时: %s", path, elapsed))
+			} else {
+				a.showInfo("完成", fmt.Sprintf("恢复完成\n\n目标磁盘: %s\n用时: %s\n\n请检查目标盘启动与数据是否正常。", d.Path, elapsed))
+			}
 		})
 	}()
-}
-
-func findCLI() (string, error) {
-	var cands []string
-	if exe, err := os.Executable(); err == nil {
-		cands = append(cands, filepath.Join(filepath.Dir(exe), "dimg"))
-	}
-	if p, err := exec.LookPath("dimg"); err == nil {
-		cands = append(cands, p)
-	}
-	cands = append(cands, "/mnt/disk/dimg")
-	for _, c := range cands {
-		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("未找到 dimg 程序，请把它和本程序放在同一目录")
-}
-
-func readImageHeader(path string) (*imageHeader, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("无法打开镜像: %v", err)
-	}
-	defer f.Close()
-	magic := make([]byte, 8)
-	if _, err := io.ReadFull(f, magic); err != nil || string(magic) != "DIMG0001" {
-		return nil, fmt.Errorf("不是有效的 DIMG 镜像文件")
-	}
-	var lb [4]byte
-	if _, err := io.ReadFull(f, lb[:]); err != nil {
-		return nil, fmt.Errorf("镜像头损坏")
-	}
-	n := binary.LittleEndian.Uint32(lb[:])
-	if n == 0 || n > 16*1024*1024 {
-		return nil, fmt.Errorf("镜像头长度无效")
-	}
-	data := make([]byte, n)
-	if _, err := io.ReadFull(f, data); err != nil {
-		return nil, fmt.Errorf("镜像头损坏")
-	}
-	var h imageHeader
-	if err := json.Unmarshal(data, &h); err != nil {
-		return nil, fmt.Errorf("镜像头解析失败: %v", err)
-	}
-	if h.Format != "DIMG" || h.Version != 1 {
-		return nil, fmt.Errorf("不支持的镜像格式或版本")
-	}
-	return &h, nil
-}
-
-func fmtSize(b uint64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
-	}
-	div, exp := uint64(unit), 0
-	for n := b / unit; n >= unit && exp < 4; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %s", float64(b)/float64(div), []string{"KB", "MB", "GB", "TB", "PB"}[exp])
 }

@@ -1,6 +1,6 @@
 name: Release
 
-# 推到 main 即构建 linux-amd64 / linux-arm64 / linux-loongarch64 三个架构的
+# 推送到 main/master 即构建 linux-amd64 / linux-arm64 / linux-loongarch64 三个架构的
 # tar.gz 包（含 dimg 与 dimg-gui），并覆盖唯一的 latest Release；也可手动触发。
 on:
   push:
@@ -19,101 +19,49 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
-          # 用 qemu-user-static：它的 binfmt 配置指向 /usr/libexec/qemu-binfmt/*-binfmt-P
-          # （静态、带 P 标志），chroot 进 aarch64/loongarch64 才能执行 /sbin/apk。
-          # 动态版 qemu-user 在 chroot 里找不到宿主机的 ld-linux，会报
-          # "chroot: failed to run command '/sbin/apk': No such file or directory"。
-          # 注册由 systemd-binfmt 负责，装完必须重载才会生效。
-          sudo systemctl restart systemd-binfmt || true
-          for a in aarch64 loongarch64; do
-            f="/proc/sys/fs/binfmt_misc/qemu-$a"
-            if [ ! -e "$f" ] || ! grep -q '^enabled' "$f"; then
-              echo "::error::binfmt for $a is not registered"
-              exit 1
-            fi
-            grep '^interpreter' "$f"
-          done
+      # dimg 与 dimg-gui 均为 CGO_ENABLED=0 的纯 Go 程序（GUI 用 xgb 直接走 X11 协议），
+      # 不需要 cgo / C 工具链 / qemu / Alpine chroot，直接按 GOARCH 交叉编译即可。
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gui/go.mod
+          cache: true
+          cache-dependency-path: gui/go.sum
 
       - name: Build packages
         run: |
           set -euo pipefail
-          ALPINE_VER=3.24.4
-          ALPINE_BRANCH=v3.24
-          MIRROR="${MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
           mkdir -p dist
 
           build_arch() {
-            pkg_arch="$1"     # 产物命名: amd64 / arm64 / loongarch64
-            alpine_arch="$2"  # Alpine 架构名: x86_64 / aarch64 / loongarch64
+            pkg_arch="$1"   # 产物命名: amd64 / arm64 / loongarch64
+            goarch="$2"     # Go 架构名: amd64 / arm64 / loong64
             work="/tmp/dimg-build-$pkg_arch"
-            rootfs="$work/rootfs"
-            stage="$work/stage"
-            sudo rm -rf "$work"
-            mkdir -p "$work/out" "$rootfs" "$stage"
+            rm -rf "$work"
+            mkdir -p "$work/out"
 
-            echo "==> [$pkg_arch] download alpine minirootfs ($alpine_arch)"
-            curl -fsSL -o "$work/rootfs.tar.gz" \
-              "$MIRROR/$ALPINE_BRANCH/releases/$alpine_arch/alpine-minirootfs-$ALPINE_VER-$alpine_arch.tar.gz"
-            sudo tar -xzf "$work/rootfs.tar.gz" -C "$rootfs"
-            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "$rootfs/etc/resolv.conf" >/dev/null
+            echo "==> [$pkg_arch] build dimg"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "$work/out/dimg" dimg.go
 
-            sudo mkdir -p "$rootfs/root/src" "$rootfs/root/out"
-            sudo cp dimg.go go.mod LICENSE "$rootfs/root/src/"
-            sudo cp -r gui "$rootfs/root/src/gui"
+            echo "==> [$pkg_arch] build dimg-gui"
+            (cd gui && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "$work/out/dimg-gui" .)
 
-            sudo mount -t proc proc "$rootfs/proc"
-            sudo mount --bind /dev "$rootfs/dev"
-            echo "==> [$pkg_arch] apk add toolchain + build"
-            if ! sudo chroot "$rootfs" /bin/sh -c '
-              set -e
-              export HOME=/root
-              export GOMAXPROCS=4
-              apk add --no-cache ca-certificates go gcc musl-dev pkgconf \
-                libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libxxf86vm-dev \
-                mesa-dev wayland-dev wayland-protocols libxkbcommon-dev >/tmp/apk.log 2>&1 \
-                || { tail -80 /tmp/apk.log; exit 1; }
-
-              cd /root/src
-              echo "==> [$0] build dimg"
-              CGO_ENABLED=0 go build -p=4 -trimpath -ldflags="-s -w" -o /root/out/dimg dimg.go
-
-              echo "==> [$0] build dimg-gui"
-              cd /root/src/gui
-              CGO_ENABLED=1 go build -p=4 -trimpath -ldflags="-s -w" -o /root/out/dimg-gui .
-            ' "$pkg_arch"; then
-              sudo umount "$rootfs/dev" || true
-              sudo umount "$rootfs/proc" || true
-              echo "::error::[$pkg_arch] build failed in chroot"
-              exit 1
-            fi
-            sudo umount "$rootfs/dev" || true
-            sudo umount "$rootfs/proc" || true
-
-            # chroot 内的 /root/out 对应宿主机的 $rootfs/root/out；
-            # rootfs 的 /root 权限为 0700 且属主是 root，普通用户无法读取，
-            # 所以用 sudo 取出并改回 runner 用户所有（后续 tar 才能正常读取）。
-            sudo install -m 0755 "$rootfs/root/out/dimg" "$stage/dimg"
-            sudo install -m 0755 "$rootfs/root/out/dimg-gui" "$stage/dimg-gui"
-            sudo chown "$(id -u):$(id -g)" "$stage/dimg" "$stage/dimg-gui"
-            cp LICENSE "$stage/"
+            cp LICENSE "$work/out/"
             # 固定包内结构：根目录下 dimg / dimg-gui / LICENSE；用 gzip -9 尽量减小发布包体积
-            tar -C "$stage" -cf - dimg dimg-gui LICENSE | gzip -9 > "dist/dimg-linux-$pkg_arch.tar.gz"
-            ls -lh "$stage" "dist/dimg-linux-$pkg_arch.tar.gz"
-            sudo rm -rf "$work"
+            tar -C "$work/out" -cf - dimg dimg-gui LICENSE | gzip -9 > "dist/dimg-linux-$pkg_arch.tar.gz"
+            ls -lh "$work/out" "dist/dimg-linux-$pkg_arch.tar.gz"
+            rm -rf "$work"
           }
 
-          build_arch amd64 x86_64
-          build_arch arm64 aarch64
-          build_arch loongarch64 loongarch64
+          build_arch amd64 amd64
+          build_arch arm64 arm64
+          build_arch loongarch64 loong64
 
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
           ls -lh dist
@@ -138,12 +86,12 @@ jobs:
           gh release create latest dist/*.tar.gz dist/SHA256SUMS \
             --target "$GITHUB_SHA" \
             --title "dimg latest (${GITHUB_SHA::7})" \
-            --notes "自动构建，每次 main 更新覆盖同一个 latest release。
+            --notes "自动构建，每次 main/master 更新覆盖同一个 latest release。
 
           提交：${GITHUB_SHA}
           构建时间 (UTC)：$(date -u +%FT%TZ)
           运行记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
 
           附件为 linux-amd64 / linux-arm64 / linux-loongarch64 三个架构的 tar.gz 包，
-          每个包内含 dimg（静态 CLI）与 dimg-gui（Alpine/musl 图形界面）及 LICENSE。" \
+          每个包内含 dimg（静态 CLI）与 dimg-gui（纯 Go X11 图形界面）及 LICENSE。" \
             --latest

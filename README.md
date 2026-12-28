@@ -1,11 +1,12 @@
 # dimg — 磁盘镜像备份&恢复工具
 
-轻量级整盘备份 / 恢复工具：`dimg` 为单文件命令行程序，`dimg-gui` 为对应的小型图形界面（Fyne），面向 PE / Live 环境下的整盘克隆场景。
+轻量级整盘备份 / 恢复工具：`dimg` 为单文件命令行程序，`dimg-gui` 为对应的极简图形界面（纯 Go + X11，无 cgo、无 OpenGL/GTK 依赖），面向 PE / Live 环境下的整盘克隆场景。
 
 - 整盘镜像格式 **DIMG v1**：磁盘头（前 1MiB）+ 各分区按序追加，zstd 压缩，分段 SHA-256 校验
 - 文件系统分区使用 `partclone` 只备份已用块（swap 或缺少 partclone 工具时回退为 raw）
 - 备份 / 恢复全程顺序 IO，无临时文件；镜像先写 `.partial` 再原子改名
 - 界面：下拉选择磁盘 → 填写/浏览/粘贴镜像路径 → 备份或恢复，带确认、进度、取消与结果提示
+- 两个程序均为 `CGO_ENABLED=0` 静态二进制（GUI 约 3.9MB），可在任意平台交叉编译（amd64 / arm64 / loong64）
 
 ## 目录结构
 
@@ -13,8 +14,11 @@
 .
 ├── dimg.go              # 命令行程序（单文件，无第三方依赖）
 ├── go.mod
-├── gui/
-│   ├── main.go          # Fyne 图形界面
+├── gui/                 # 纯 Go X11 图形界面
+│   ├── main.go          # 事件循环、窗口、剪贴板、备份/恢复执行
+│   ├── render.go        # 画布、字体、控件与弹窗绘制
+│   ├── entries.go       # 文本输入/选区/光标
+│   ├── data.go          # 磁盘/镜像/文件列表逻辑
 │   ├── go.mod
 │   └── go.sum
 ├── scripts/
@@ -49,28 +53,23 @@
 
 ## 构建
 
-### 命令行（任意 Go 环境）
+要求 Go 1.26+（`gui/go.mod` 中的依赖 `golang.org/x/image` 需要）。
+
+### 命令行与图形界面（任意 Go 环境，支持交叉编译）
 
 ```sh
-./scripts/build.sh cli
+./scripts/build.sh all                       # 默认 linux/amd64
+GOARCH=arm64 ./scripts/build.sh all          # 交叉编译 arm64
+GOARCH=loong64 ./scripts/build.sh all        # 交叉编译 loongarch64
+
 # 等价于:
 # CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dimg dimg.go
+# (cd gui && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dimg-gui .)
 ```
 
-### 图形界面（需要 musl 环境 + X11/GL 开发库）
+两者都是静态链接的纯 Go 程序，**不需要 cgo、C 交叉工具链、musl 环境、OpenGL/Mesa 或 GTK**，在任意平台都能交叉编译出可直接放进 Alpine PE 的二进制；`dimg-gui` 约 3.9MB。
 
-`dimg-gui` 使用 Fyne（cgo + OpenGL）。PE 系统通常是 Alpine/musl，因此需在同为 musl 的环境里编译，并安装开发头文件：
-
-```sh
-# Alpine 3.24 示例
-apk add go gcc musl-dev pkgconf \
-  libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libxxf86vm-dev \
-  mesa-dev wayland-dev wayland-protocols libxkbcommon-dev
-
-./scripts/build.sh gui
-```
-
-产物为 `dimg-gui`（约 24MB），与 `dimg` 放在同一目录即可（界面会优先找同目录的 `dimg`，其次查 `PATH`）。
+运行时：`dimg-gui` 需要 X11 显示服务（Xorg，PE 桌面环境已自带）以及一款 CJK 字体（优先 `Noto Sans CJK`，缺失中文会无法显示），与 `dimg` 放在同一目录即可（界面会优先找同目录的 `dimg`，其次查 `PATH` 与 `/mnt/disk/dimg`）。
 
 ## 命令行用法
 
@@ -90,20 +89,23 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb   # 恢复到目标整盘（需二次�
 ## 图形界面
 
 1. **选择磁盘**：下拉框列出整盘（型号、容量、分区数、挂载状态）；右侧“刷新”
-2. **镜像路径**：可直接输入或粘贴路径，或点“浏览...”
-   - “浏览...”打开独立窗口（默认 `/`）：顶部一行为 `路径 | 文件名 | 取消 | 确定`，下方为目录/`.dimg` 文件列表；路径框回车跳转，`↑ 上级目录` 返回上级
+2. **镜像路径**：可直接输入、粘贴路径（Ctrl+V / Ctrl+C / Ctrl+A），或点“浏览...”
+   - “浏览...”打开独立窗口（默认 `/`）：顶部一行为 `路径 | 文件名 | 取消 | 确定`，下方为目录/`.dimg` 文件列表；路径框回车跳转，`上级目录` 返回上级，列表支持滚轮
+   - 支持方向键 / Home / End / Backspace / Delete 编辑，Tab 在路径与文件名之间切换，Enter 提交
 3. 底部提示当前模式（备份/恢复），点击“备份到镜像”或“从镜像恢复”：
    - 确认弹窗显示源盘/目标盘信息；恢复有清空数据警告并预检容量
    - 执行中显示当前阶段、总进度条、已用时、最近日志，可“取消”
    - 完成后提示结果与用时，同时刷新磁盘列表
 
+说明：界面由程序自绘，采用深色主题、中文字体来自系统 `Noto Sans CJK`；剪贴板直接通过 X11 Selection 实现，无需 `xclip/xsel`。当前暂不支持中文输入法（IME），中文文件名可通过粘贴或文件浏览选择。
+
 ## 在 PE 环境部署（LinuxPE / Alpine 等）
 
 1. 将编译好的 `dimg`、`dimg-gui` 放入同一目录（如 `/mnt/disk/` 或镜像内 `/usr/local/bin/`）
-2. 若需要图形界面，系统需具备 OpenGL / GLX 运行时（部分精简 PE 会裁掉）：
-   - 包：`mesa`、`mesa-gl`、`mesa-egl`、`mesa-gles`、`mesa-dri-gallium`、`llvm22-libs`、`xorg-server`（含 `libglx.so`）
-   - 检查文件：`/usr/lib/libGL.so.1`、`/usr/lib/libEGL.so.1`、`/usr/lib/libgallium-*.so`、`/usr/lib/libLLVM.so.*`、`/usr/lib/xorg/modules/extensions/libglx.so`
-   - 若这些包在 apk 数据库里是“已安装但文件被裁掉”，运行 `apk fix <包名>` 重新安装并重启 Xorg（`killall Xorg`）后 GLX 才会生效；中文字体来自系统 `Noto Sans CJK`（fontconfig）
+2. 图形界面只要求：
+   - X11 桌面（Xorg / XFCE 等，PE 自带）
+   - CJK 字体（`Noto Sans CJK` 等，用于中文显示）
+   - **不需要** OpenGL / Mesa / LLVM / GTK 等任何额外库
 3. 写入介质若为 NTFS/exFAT 等，需系统带对应驱动（如 `ntfs-3g`）
 
 ## 限制与注意事项
@@ -113,12 +115,13 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb   # 恢复到目标整盘（需二次�
 - 恢复后未使用的块不写入也不清零（可能残留旧数据）
 - 恢复时仅校验镜像结构、结束标记与段数量，不做逐段哈希比对（完整性校验请用 `dimg verify`）
 - 不支持加密、远程传输；镜像需保存在外部磁盘或网络挂载目录
+- 图形界面仅支持 X11、固定窗口尺寸，暂不支持中文输入法（IME）
 
 ## CI 发布
 
-推送到 `main`（或手动触发 Actions）会自动：
+推送到 `main` / `master`（或手动触发 Actions）会自动：
 
-1. 在 Alpine 3.24 各架构 rootfs 中构建 `dimg` 与 `dimg-gui`（arm64 / loongarch64 通过 `qemu-user-static` 运行）
+1. 在 ubuntu runner 上用 Go 工具链直接交叉编译三个架构（`CGO_ENABLED=0`，无需 qemu / chroot）：`amd64`、`arm64`、`loongarch64`（`GOARCH=loong64`）
 2. 生成三个压缩包：`dimg-linux-amd64.tar.gz`、`dimg-linux-arm64.tar.gz`、`dimg-linux-loongarch64.tar.gz`（包内为 `dimg`、`dimg-gui`、`LICENSE`）以及 `SHA256SUMS`
 3. 覆盖唯一的 `latest` Release（旧 Release 与 `latest` tag 会先被删除）
 
