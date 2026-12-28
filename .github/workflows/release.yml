@@ -42,12 +42,6 @@ jobs:
             grep '^interpreter' "$f"
           done
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo apt-get clean
-          df -h /
-
       - name: Build packages
         run: |
           set -euo pipefail
@@ -100,7 +94,8 @@ jobs:
 
             cp "$work/out/dimg" "$work/out/dimg-gui" "$stage/"
             cp LICENSE "$stage/"
-            tar -C "$stage" -czf "dist/dimg-linux-$pkg_arch.tar.gz" dimg dimg-gui LICENSE
+            # 固定包内结构：根目录下 dimg / dimg-gui / LICENSE；用 gzip -9 尽量减小发布包体积
+            tar -C "$stage" -cf - dimg dimg-gui LICENSE | gzip -9 > "dist/dimg-linux-$pkg_arch.tar.gz"
             ls -lh "$work/out" "dist/dimg-linux-$pkg_arch.tar.gz"
             rm -rf "$work"
           }

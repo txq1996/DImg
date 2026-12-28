@@ -122,6 +122,18 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb   # 恢复到目标整盘（需二次�
 2. 生成三个压缩包：`dimg-linux-amd64.tar.gz`、`dimg-linux-arm64.tar.gz`、`dimg-linux-loongarch64.tar.gz`（包内为 `dimg`、`dimg-gui`、`LICENSE`）以及 `SHA256SUMS`
 3. 覆盖唯一的 `latest` Release（旧 Release 与 `latest` tag 会先被删除）
 
+### 发布约定（重要）
+
+> **禁止修改发布结构。** 其他项目依赖本项目的自动化 CI 构建结果，以下内容属于对外契约，任何改动都会导致下游构建失败：
+>
+> - Release：有且只有一个 `latest` Release / tag
+> - 资产文件名：`dimg-linux-amd64.tar.gz`、`dimg-linux-arm64.tar.gz`、`dimg-linux-loongarch64.tar.gz`、`SHA256SUMS`
+> - 压缩包格式与包内结构：`.tar.gz`；包根目录平铺 `dimg`、`dimg-gui`、`LICENSE`（不得增删文件、改名或加子目录）
+>
+> 如确实需要不兼容调整，应新增并行产物或另行沟通，不要直接修改上述结构。
+>
+> 在保持上述结构与功能的前提下，**需要尽可能减小发布文件体积**：编译使用 `-trimpath -ldflags="-s -w"`，打包使用 `gzip -9`，不向包内添加调试符号、缓存或无关文件。
+
 ## 许可
 
 [MIT](LICENSE)
