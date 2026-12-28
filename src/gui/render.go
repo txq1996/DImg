@@ -448,6 +448,10 @@ func (a *App) renderMain() {
 	case 2:
 		a.renderEditTab(c)
 	}
+	if a.infoOpen {
+		a.renderInfo(c)
+	}
+	a.drawInfoButton(c)
 	a.present(a.winMain, a.pixMain, a.gcMain, c)
 }
 

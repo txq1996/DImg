@@ -100,6 +100,7 @@ type App struct {
 
 	notice    string
 	noticeErr bool
+	infoOpen  bool
 	flow      *opFlow
 
 	browse *browser
@@ -441,6 +442,24 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		a.flowClick(x, y, btn)
 		return
 	}
+	if btn == 1 && a.infoBtnRect().hit(x, y) {
+		a.infoOpen = !a.infoOpen
+		a.ddOpen = false
+		a.ddElasticOpen = false
+		a.editGrowOpen = -1
+		a.dirtyMain = true
+		return
+	}
+	if a.infoOpen {
+		if btn == 1 {
+			panel, closeR, _ := a.infoLayout()
+			if closeR.hit(x, y) || !panel.hit(x, y) {
+				a.infoOpen = false
+				a.dirtyMain = true
+			}
+		}
+		return
+	}
 	if btn == 1 {
 		switch {
 		case rTabBackup.hit(x, y):
@@ -626,6 +645,13 @@ func (a *App) handleKey(e xproto.KeyPressEvent) {
 	ctrl := e.State&xproto.KeyButMaskControl != 0
 	ks := a.keysym(e.Detail, shift)
 	if e.Event == a.winMain {
+		if a.infoOpen {
+			if ks == ksEscape || ks == ksReturn || ks == ksKPEnter {
+				a.infoOpen = false
+				a.dirtyMain = true
+			}
+			return
+		}
 		if a.flow != nil {
 			a.flowKey(ks)
 			return

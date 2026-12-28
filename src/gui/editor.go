@@ -489,7 +489,7 @@ func (a *App) renderEditTab(c *canvas) {
 					c.rbox(growR.x, growR.y, growR.w, growR.h, 6, colInput, border)
 					c.text(fontBody, growR.x+10, vtop(fontBody, growR.y, growR.h), colText, "剩余空间")
 				} else {
-					drawEntryPad(c, growR, &a.editEntries[idx], a.editFocusIdx == idx || open, "不扩容 / 自定义", fontBody, 26)
+					drawEntryPad(c, growR, &a.editEntries[idx], a.editFocusIdx == idx || open, "无", fontBody, 26)
 				}
 				drawTriangleDown(c, growR.x+growR.w-16, growR.y+growR.h/2, colMuted)
 			} else {
