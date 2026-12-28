@@ -34,14 +34,14 @@ type xatoms struct {
 }
 
 type progState struct {
-	stageName string
-	frac      float64
-	overall   float64
-	log       string
-	stages    []stageItem
-	logs      []string
-	speed     float64
-	bytes     uint64
+	stageName  string
+	frac       float64
+	overall    float64
+	log        string
+	stages     []stageItem
+	logs       []string
+	readSpeed  float64
+	writeSpeed float64
 }
 
 type browser struct {
@@ -1454,20 +1454,7 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 		stages := cloneStages(initStages)
 		var logs []string
 		cur := 0
-		lastTime := time.Now()
-		lastBytes := uint64(0)
-		speed := 0.0
-		processedBytes := func() uint64 {
-			var total uint64
-			for _, st := range stages {
-				if st.status == stageDone || st.status == stageFail {
-					total += st.size
-				} else if st.status == stageRunning && st.size > 0 {
-					total += uint64(float64(st.size) * st.frac)
-				}
-			}
-			return total
-		}
+		readSpeed, writeSpeed := 0.0, 0.0
 
 		overall := func() float64 {
 			if len(stages) == 0 {
@@ -1484,27 +1471,10 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 			return sum / float64(len(stages)) * 100
 		}
 		postProgress := func() {
-			now := time.Now()
-			bytes := processedBytes()
-			if dt := now.Sub(lastTime).Seconds(); dt >= 0.05 {
-				if bytes > lastBytes {
-					inst := float64(bytes-lastBytes) / dt
-					if speed == 0 {
-						speed = inst
-					} else {
-						speed = speed*0.65 + inst*0.35
-					}
-				} else if dt > 1.0 {
-					speed *= 0.5
-				}
-				lastBytes = bytes
-				lastTime = now
-			}
 			stCopy := cloneStages(stages)
 			lgCopy := append([]string(nil), logs...)
 			ov := overall()
-			sp := speed
-			by := bytes
+			rs, ws := readSpeed, writeSpeed
 			name := ""
 			frac := 0.0
 			if cur >= 0 && cur < len(stages) {
@@ -1515,8 +1485,8 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 				a.prog.stages = stCopy
 				a.prog.logs = lgCopy
 				a.prog.overall = ov
-				a.prog.speed = sp
-				a.prog.bytes = by
+				a.prog.readSpeed = rs
+				a.prog.writeSpeed = ws
 				a.prog.stageName = name
 				a.prog.frac = frac
 				a.dirtyMain = true
@@ -1573,6 +1543,12 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 				if s == "" {
 					return
 				}
+			}
+			if m := speedRe.FindStringSubmatch(s); m != nil {
+				readSpeed = parseRateToken(m[1])
+				writeSpeed = parseRateToken(m[2])
+				postProgress()
+				return
 			}
 			if m := pctRe.FindStringSubmatch(s); m != nil {
 				if v, e := strconv.ParseFloat(m[1], 64); e == nil && cur >= 0 && cur < len(stages) {

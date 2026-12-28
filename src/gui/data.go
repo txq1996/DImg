@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -231,3 +232,30 @@ func fmtSize(b uint64) string {
 
 var pctRe = regexp.MustCompile(`Completed:\s*([0-9]+(?:\.[0-9]+)?)%`)
 var rawProgRe = regexp.MustCompile(`^进度[ ]+[^:]+:[ ]*([0-9]+(?:[.][0-9]+)?)%`)
+var speedRe = regexp.MustCompile(`IO 读取 ([0-9.]+ [A-Za-z]+)/s 写入 ([0-9.]+ [A-Za-z]+)/s`)
+
+func parseRateToken(s string) float64 {
+	s = strings.TrimSpace(s)
+	i := strings.IndexByte(s, ' ')
+	if i < 0 {
+		return 0
+	}
+	num, err := strconv.ParseFloat(strings.TrimSpace(s[:i]), 64)
+	if err != nil {
+		return 0
+	}
+	mult := 1.0
+	switch strings.ToLower(strings.TrimSpace(s[i+1:])) {
+	case "kib":
+		mult = 1024
+	case "mib":
+		mult = 1024 * 1024
+	case "gib":
+		mult = 1024 * 1024 * 1024
+	case "tib":
+		mult = 1024 * 1024 * 1024 * 1024
+	case "pib":
+		mult = 1024 * 1024 * 1024 * 1024 * 1024
+	}
+	return num * mult
+}

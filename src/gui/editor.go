@@ -352,15 +352,7 @@ func (a *App) renderEditTab(c *canvas) {
 	growX := a.editRowGrowRect(0).x
 	elasticX := a.editRowElasticRect(0).x
 
-	if a.editHeader == nil {
-		msg := a.editErr
-		col := colErr
-		if msg == "" {
-			msg = "选择镜像后点击“加载”"
-			col = colMuted
-		}
-		c.text(14, 32, edInfoY+4, col, fitText(14, msg, W-72))
-	} else {
+	if a.editHeader != nil {
 		h := a.editHeader
 		info := fmt.Sprintf("%s · %s · %d 个分区", h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions))
 		c.text(12, 32, edInfoY, colMuted, fitText(12, info, W-56))
@@ -440,18 +432,10 @@ func (a *App) renderEditTab(c *canvas) {
 			}
 			c.rrect(trackX, thumbY, 4, thumbH, 2, colMuted)
 		}
-		if a.editErr != "" {
-			c.text(12, 32, edErrorY, colErr, fitText(12, a.editErr, W-56))
-		} else if a.notice != "" {
-			col := colOk
-			if a.noticeErr {
-				col = colErr
-			}
-			c.text(12, 32, edErrorY, col, fitText(12, a.notice, W-56))
-		}
 	}
 	c.fill(24, edDividerY, W-48, 1, colBorder)
 	if a.editHeader != nil {
 		drawButton(c, a.editSaveRect(), "保存", btnPrimary, a.running)
 	}
+	a.drawEditFooter(c, a.editSaveRect().x)
 }

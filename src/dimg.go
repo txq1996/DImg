@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,6 +53,65 @@ func (p *progressReader) Read(b []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+var ioReadBytes, ioWriteBytes uint64
+
+type countingReader struct {
+	r   io.Reader
+	dst *uint64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		atomic.AddUint64(c.dst, uint64(n))
+	}
+	return n, err
+}
+
+type countingWriter struct {
+	w   io.Writer
+	dst *uint64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if n > 0 {
+		atomic.AddUint64(c.dst, uint64(n))
+	}
+	return n, err
+}
+
+// startIOSpeed 启动读写速度采样器，每 300ms 输出一行 "IO 读取 X/s 写入 Y/s" 到 stderr。
+func startIOSpeed() func() {
+	atomic.StoreUint64(&ioReadBytes, 0)
+	atomic.StoreUint64(&ioWriteBytes, 0)
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(300 * time.Millisecond)
+		defer t.Stop()
+		lastR, lastW := uint64(0), uint64(0)
+		lastT := time.Now()
+		for {
+			select {
+			case <-stop:
+				return
+			case now := <-t.C:
+				r := atomic.LoadUint64(&ioReadBytes)
+				w := atomic.LoadUint64(&ioWriteBytes)
+				dt := now.Sub(lastT).Seconds()
+				if dt <= 0 {
+					continue
+				}
+				rs := uint64(float64(r-lastR) / dt)
+				ws := uint64(float64(w-lastW) / dt)
+				lastR, lastW, lastT = r, w, now
+				fmt.Fprintf(os.Stderr, "IO 读取 %s/s 写入 %s/s\n", humanSize(rs), humanSize(ws))
+			}
+		}
+	}()
+	return func() { close(stop) }
 }
 
 // logTail 缓存子进程 stderr 的最后若干字节，供失败时附加到错误信息中。
@@ -418,9 +478,9 @@ func writePayload(w io.Writer, name string, source string, raw bool, expected ui
 
 	copyDone := make(chan error, 1)
 	go func() {
-		var src io.Reader = pr
+		var src io.Reader = &countingReader{r: pr, dst: &ioReadBytes}
 		if raw && expected > 0 {
-			src = &progressReader{r: pr, total: expected, label: source}
+			src = &progressReader{r: src, total: expected, label: source}
 		}
 		_, e := io.Copy(zw, src)
 		_ = zw.Close()
@@ -573,6 +633,9 @@ func backup(disk, image, elastic string) error {
 	if err != nil {
 		return err
 	}
+	stopIO := startIOSpeed()
+	defer stopIO()
+	cw := &countingWriter{w: f, dst: &ioWriteBytes}
 	ok := false
 	defer func() {
 		_ = f.Close()
@@ -581,10 +644,10 @@ func backup(disk, image, elastic string) error {
 			fmt.Fprintf(os.Stderr, "备份未完成，已清理临时文件: %s\n", tmp)
 		}
 	}()
-	if _, err := io.WriteString(f, magic); err != nil {
+	if _, err := io.WriteString(cw, magic); err != nil {
 		return err
 	}
-	if err := writeHeaderJSON(f, h); err != nil {
+	if err := writeHeaderJSON(cw, h); err != nil {
 		return err
 	}
 	infos := make([]PayloadInfo, 0, len(h.Partitions)+1)
@@ -618,17 +681,17 @@ func backup(disk, image, elastic string) error {
 		return err
 	}
 	done := make(chan error, 1)
-	go func() { _, e := io.Copy(zw, hr); _ = zw.Close(); done <- e }()
+	go func() { _, e := io.Copy(zw, &countingReader{r: hr, dst: &ioReadBytes}); _ = zw.Close(); done <- e }()
 	hi := PayloadInfo{Name: "__disk_head__"}
 	hash := sha256.New()
 	buf := make([]byte, chunkSize)
 	for {
 		n, e := zr.Read(buf)
 		if n > 0 {
-			if err := writeU32(f, uint32(n)); err != nil {
+			if err := writeU32(cw, uint32(n)); err != nil {
 				return err
 			}
-			if _, err := f.Write(buf[:n]); err != nil {
+			if _, err := cw.Write(buf[:n]); err != nil {
 				return err
 			}
 			_, _ = hash.Write(buf[:n])
@@ -641,7 +704,7 @@ func backup(disk, image, elastic string) error {
 			return e
 		}
 	}
-	if err := writeU32(f, 0); err != nil {
+	if err := writeU32(cw, 0); err != nil {
 		return err
 	}
 	if err := <-done; err != nil {
@@ -672,17 +735,17 @@ func backup(disk, image, elastic string) error {
 		if !raw {
 			name = "part:" + p.FSType
 		}
-		pi, e := writePayload(f, name, p.Path, raw, p.Size)
+		pi, e := writePayload(cw, name, p.Path, raw, p.Size)
 		if e != nil {
 			return e
 		}
 		pi.Name = name
 		infos = append(infos, pi)
 	}
-	if _, err := io.WriteString(f, footerMagic); err != nil {
+	if _, err := io.WriteString(cw, footerMagic); err != nil {
 		return err
 	}
-	if err := writeJSON(f, Footer{Complete: true, Payloads: infos}); err != nil {
+	if err := writeJSON(cw, Footer{Complete: true, Payloads: infos}); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -865,15 +928,18 @@ func restore(image, target string, expand, noExpand bool) error {
 		return fmt.Errorf("确认失败，已取消")
 	}
 
+	stopIO := startIOSpeed()
+	defer stopIO()
+	cr := &countingReader{r: f, dst: &ioReadBytes}
 	// Read first payload (disk boot area), decompress it directly to target.
-	name, err := readPayloadHeader(f)
+	name, err := readPayloadHeader(cr)
 	if err != nil {
 		return err
 	}
 	if name != "__disk_head__" {
 		return fmt.Errorf("镜像缺少磁盘头部数据")
 	}
-	if err := restorePayload(f, target, true); err != nil {
+	if err := restorePayload(cr, target, true); err != nil {
 		return fmt.Errorf("恢复磁盘头部失败: %w", err)
 	}
 
@@ -889,7 +955,7 @@ func restore(image, target string, expand, noExpand bool) error {
 		fmt.Fprintf(os.Stderr, "提示: 重新读取分区表未成功: %v\n", err)
 	}
 	for _, p := range h.Partitions {
-		name, err := readPayloadHeader(f)
+		name, err := readPayloadHeader(cr)
 		if err != nil {
 			return err
 		}
@@ -917,20 +983,20 @@ func restore(image, target string, expand, noExpand bool) error {
 			}
 		}
 		fmt.Printf("恢复 %s -> %s\n", p.Path, tp)
-		if err := restorePayloadToPartition(f, name, tp, p.Size); err != nil {
+		if err := restorePayloadToPartition(cr, name, tp, p.Size); err != nil {
 			return fmt.Errorf("恢复 %s 失败: %w", tp, err)
 		}
 	}
 	// Footer integrity check
 	m := make([]byte, len(footerMagic))
-	if _, err := io.ReadFull(f, m); err != nil {
+	if _, err := io.ReadFull(cr, m); err != nil {
 		return err
 	}
 	if string(m) != footerMagic {
 		return fmt.Errorf("镜像缺少完成标记")
 	}
 	var ft Footer
-	if err := readJSON(f, &ft); err != nil {
+	if err := readJSON(cr, &ft); err != nil {
 		return err
 	}
 	if !ft.Complete || len(ft.Payloads) != len(h.Partitions)+1 {
@@ -1753,9 +1819,9 @@ func restorePayloadToPartition(r io.Reader, name, target string, expected uint64
 	}
 	copyDone := make(chan error, 1)
 	go func() {
-		var src io.Reader = zOut
+		var src io.Reader = &countingReader{r: zOut, dst: &ioWriteBytes}
 		if strings.HasPrefix(name, "raw:") && expected > 0 {
-			src = &progressReader{r: zOut, total: expected, label: target}
+			src = &progressReader{r: src, total: expected, label: target}
 		}
 		_, e := io.Copy(cIn, src)
 		_ = cIn.Close()

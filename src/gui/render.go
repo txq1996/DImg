@@ -535,27 +535,74 @@ func drawCheckboxRow(c *canvas, r rect, checked bool, label string, enabled bool
 	c.text(14, cb.x+28, vtop(14, r.y, r.h), fg, label)
 }
 
-// drawHintOrNotice 在表单下方绘制提示或内联错误/通知信息（不弹窗）。
-func (a *App) drawHintOrNotice(c *canvas) {
-	W := a.winW
-	if a.notice != "" {
-		col := colText
-		if a.noticeErr {
-			col = colErr
-		} else {
-			col = colAccent
-		}
-		y := noticeY
-		for i, ln := range wrapText(13, a.notice, W-56) {
-			if i >= 6 {
-				break
-			}
-			c.text(13, 32, y, col, ln)
-			y += 20
-		}
+// drawFooter 在底部按钮区左侧绘制提示/通知（最多两行）。
+func (a *App) drawFooter(c *canvas, rightX int) {
+	x := 28
+	maxW := rightX - 12 - x
+	if maxW < 80 {
 		return
 	}
-	c.text(13, 32, noticeY, colMuted, fitText(13, a.hint, W-56))
+	msg := a.hint
+	col := colMuted
+	if a.notice != "" {
+		msg = a.notice
+		col = colAccent
+		if a.noticeErr {
+			col = colErr
+		}
+	}
+	if msg == "" {
+		return
+	}
+	lines := wrapText(12, msg, maxW)
+	if len(lines) > 2 {
+		lines = lines[:2]
+		lines[1] = fitText(12, lines[1]+"…", maxW)
+	}
+	bottomY := a.winH - 16 - 38
+	y := bottomY + (38-len(lines)*15)/2
+	for _, ln := range lines {
+		c.text(12, x, y, col, ln)
+		y += 15
+	}
+}
+
+// drawEditFooter 在“修改”页底部按钮区左侧绘制提示/错误/保存结果。
+func (a *App) drawEditFooter(c *canvas, rightX int) {
+	x := 28
+	maxW := rightX - 12 - x
+	if maxW < 80 {
+		return
+	}
+	msg := ""
+	col := colMuted
+	switch {
+	case a.editErr != "":
+		msg = a.editErr
+		col = colErr
+	case a.notice != "":
+		msg = a.notice
+		col = colOk
+		if a.noticeErr {
+			col = colErr
+		}
+	case a.editHeader == nil:
+		msg = "选择镜像后点击“加载”"
+	}
+	if msg == "" {
+		return
+	}
+	lines := wrapText(12, msg, maxW)
+	if len(lines) > 2 {
+		lines = lines[:2]
+		lines[1] = fitText(12, lines[1]+"…", maxW)
+	}
+	bottomY := a.winH - 16 - 38
+	y := bottomY + (38-len(lines)*15)/2
+	for _, ln := range lines {
+		c.text(12, x, y, col, ln)
+		y += 15
+	}
 }
 
 func (a *App) renderBackupTab(c *canvas) {
@@ -592,10 +639,9 @@ func (a *App) renderBackupTab(c *canvas) {
 		drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
 	}
 
-	a.drawHintOrNotice(c)
-
 	c.fill(24, edDividerY, a.winW-48, 1, colBorder)
 	drawButton(c, rBackup, "开始备份", btnPrimary, a.running)
+	a.drawFooter(c, rBackup.x)
 
 	a.drawDiskDropdown(c)
 	a.drawElasticDropdown(c)
@@ -639,10 +685,9 @@ func (a *App) renderRestoreTab(c *canvas) {
 		drawCheckboxRow(c, rExpand, a.expand, "自动扩容（应用修改后的分区大小与自动扩容分区）", !a.running)
 	}
 
-	a.drawHintOrNotice(c)
-
 	c.fill(24, edDividerY, a.winW-48, 1, colBorder)
 	drawButton(c, rRestore, "开始恢复", btnDanger, a.running)
+	a.drawFooter(c, rRestore.x)
 
 	a.drawDiskDropdown(c)
 }

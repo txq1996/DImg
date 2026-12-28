@@ -112,7 +112,8 @@ func (a *App) renderFlowProgress(c *canvas) {
 	c.text(16, x, y, colText, fitText(16, f.title, W-56))
 	y += 26
 	elapsed := time.Since(f.start).Round(time.Second)
-	info := fmt.Sprintf("总用时 %s    总进度 %.0f%%    IO 速度 %s/s", formatClock(elapsed), a.prog.overall, fmtSize(uint64(a.prog.speed)))
+	info := fmt.Sprintf("总用时 %s    总进度 %.0f%%    读取 %s/s    写入 %s/s",
+		formatClock(elapsed), a.prog.overall, fmtSize(uint64(a.prog.readSpeed)), fmtSize(uint64(a.prog.writeSpeed)))
 	if f.kind == "backup" && f.outPath != "" {
 		if sz, ok := liveBackupSize(f.outPath); ok {
 			info += "    镜像大小 " + fmtSize(sz)

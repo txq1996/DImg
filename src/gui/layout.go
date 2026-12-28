@@ -85,6 +85,6 @@ func (a *App) layoutMain() {
 	dividerY := bottomY - 12
 	edDividerY = dividerY
 	edErrorY = dividerY - 19
-	edListBottomY = edErrorY - 8
+	edListBottomY = dividerY - 8
 	edSaveY = bottomY
 }
