@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	appTitle  = "磁盘镜像"
+	appTitle  = "磁盘镜像备份&恢复工具"
 	imgSuffix = ".dimg"
 	rowHeight = 40
 )

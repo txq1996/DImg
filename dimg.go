@@ -956,7 +956,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Println(`dimg - 磁盘镜像工具 v0.2
+	fmt.Println(`磁盘镜像备份&恢复工具 (dimg) v0.2
 用法:
   dimg list
   dimg info <整盘设备>
