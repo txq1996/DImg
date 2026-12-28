@@ -51,9 +51,10 @@ type imageHeader struct {
 	SourceDisk string `json:"source_disk"`
 	DiskBytes  uint64 `json:"disk_bytes"`
 	Partitions []struct {
-		Path   string `json:"path"`
-		FSType string `json:"fstype"`
-		PartN  int    `json:"partn"`
+		Path    string `json:"path"`
+		FSType  string `json:"fstype"`
+		PartN   int    `json:"partn"`
+		Elastic bool   `json:"elastic"`
 	} `json:"partitions"`
 }
 

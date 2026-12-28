@@ -55,11 +55,12 @@ func (r rect) hit(x, y int) bool {
 
 // 主窗口布局
 var (
-	rSelect  = rect{112, 104, mainW - 24 - 94 - 8 - 112, 40}
-	rRefresh = rect{mainW - 24 - 94, 104, 94, 40}
-	rPath    = rect{112, 164, mainW - 24 - 94 - 8 - 112, 40}
-	rBrowse  = rect{mainW - 24 - 94, 164, 94, 40}
-	rExpand  = rect{112, 222, mainW - 24 - 112, 26}
+	rSelect  = rect{112, 96, mainW - 24 - 94 - 8 - 112, 36}
+	rRefresh = rect{mainW - 24 - 94, 96, 94, 36}
+	rPath    = rect{112, 148, mainW - 24 - 94 - 8 - 112, 36}
+	rBrowse  = rect{mainW - 24 - 94, 148, 94, 36}
+	rElastic = rect{112, 200, mainW - 24 - 112, 36}
+	rExpand  = rect{112, 250, mainW - 24 - 112, 26}
 	rRestore = rect{mainW - 24 - 190 - 10 - 190, 396, 190, 44}
 	rBackup  = rect{mainW - 24 - 190, 396, 190, 44}
 )
@@ -435,6 +436,29 @@ func (a *App) renderMain() {
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
+	// 第三行：弹性分区（备份时写入镜像，恢复时自动扩容该分区）
+	c.text(15, 24, vtop(15, rElastic.y, rElastic.h), colText, "弹性分区")
+	eb := colBorder
+	if a.ddElasticOpen {
+		eb = colAccent
+	}
+	c.rbox(rElastic.x, rElastic.y, rElastic.w, rElastic.h, 6, colInput, eb)
+	eText := "请先选择磁盘"
+	eCol := colMuted
+	if opts := a.elasticOptions(); len(opts) > 0 {
+		sel := a.elasticSel
+		if sel < 0 || sel >= len(opts) {
+			sel = 0
+		}
+		eText = opts[sel]
+		if sel > 0 {
+			eCol = colText
+		}
+	}
+	c.text(15, rElastic.x+10, vtop(15, rElastic.y, rElastic.h), eCol,
+		fitText(15, eText, rElastic.w-36))
+	drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
+
 	// 扩容选项（仅恢复时生效）
 	cb := rect{rExpand.x, rExpand.y + (rExpand.h-18)/2, 18, 18}
 	c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colInput, colBorder)
@@ -452,10 +476,10 @@ func (a *App) renderMain() {
 		expCol = colMuted
 	}
 	c.text(14, rExpand.x+28, vtop(14, rExpand.y, rExpand.h), expCol,
-		fitText(14, "恢复时扩容最后一个分区到目标盘剩余空间（仅目标盘更大时生效）", rExpand.w-28))
+		fitText(14, "恢复时自动扩容到目标盘剩余空间（优先弹性分区，未标记时扩容最后分区）", rExpand.w-28))
 
 	// 提示
-	c.text(14, 24, 272, colMuted, fitText(14, a.hint, mainW-48))
+	c.text(14, 24, 286, colMuted, fitText(14, a.hint, mainW-48))
 
 	// 下拉列表（绘制在提示之上）
 	if a.ddOpen {
@@ -483,6 +507,26 @@ func (a *App) renderMain() {
 		if len(a.diskOptions) == 0 {
 			iy := listR.y + 2
 			c.text(14, listR.x+10, vtop(14, iy, itemH), colMuted, "（未检测到磁盘）")
+		}
+	}
+	if a.ddElasticOpen {
+		itemH := 38
+		opts := a.elasticOptions()
+		listR := rect{rElastic.x, rElastic.y + rElastic.h + 2, rElastic.w, len(opts)*itemH + 4}
+		if listR.y+listR.h > mainH-46 {
+			listR.h = mainH - 46 - listR.y
+		}
+		c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
+		for i := range opts {
+			iy := listR.y + 2 + i*itemH
+			if iy+itemH > listR.y+listR.h {
+				break
+			}
+			if i == a.elasticSel {
+				c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
+			}
+			c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
+				fitText(14, opts[i], listR.w-20))
 		}
 	}
 

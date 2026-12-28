@@ -79,10 +79,12 @@ type App struct {
 	gcMain  xproto.Gcontext
 	pixMain xproto.Pixmap
 
-	disks        []diskInfo
-	diskOptions  []string
-	selectedDisk int
-	ddOpen       bool
+	disks         []diskInfo
+	diskOptions   []string
+	selectedDisk  int
+	ddOpen        bool
+	ddElasticOpen bool
+	elasticSel    int // 0 不设置；>0 为当前磁盘 Children 的序号（1-based）
 
 	pathE      entry
 	focusField int // 0 无 1 主窗口镜像路径 2 文件选择窗路径 3 文件选择窗文件名
@@ -141,6 +143,7 @@ func main() {
 		conn:         conn,
 		scr:          setup.DefaultScreen(conn),
 		selectedDisk: -1,
+		expand:       true,
 		ui:           make(chan func(), 512),
 		evCh:         make(chan evMsg, 128),
 		clipProp:     intern(conn, "_DIMG_PASTE"),
@@ -360,6 +363,27 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		}
 		return
 	}
+	if a.ddElasticOpen {
+		itemH := 38
+		listY := rElastic.y + rElastic.h + 2
+		if rElastic.hit(x, y) {
+			a.ddElasticOpen = false
+			a.dirtyMain = true
+			return
+		}
+		if x >= rElastic.x && x < rElastic.x+rElastic.w && y >= listY+2 {
+			idx := (y - (listY + 2)) / itemH
+			if idx >= 0 && idx < len(a.elasticOptions()) {
+				a.elasticSel = idx
+				a.ddElasticOpen = false
+				a.dirtyMain = true
+				return
+			}
+		}
+		a.ddElasticOpen = false
+		a.dirtyMain = true
+		return
+	}
 	if a.ddOpen {
 		itemH := 38
 		listY := rSelect.y + rSelect.h + 2
@@ -371,8 +395,12 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		if x >= rSelect.x && x < rSelect.x+rSelect.w && y >= listY+2 {
 			idx := (y - (listY + 2)) / itemH
 			if idx >= 0 && idx < len(a.diskOptions) {
+				if a.selectedDisk != idx {
+					a.elasticSel = 0
+				}
 				a.selectedDisk = idx
 				a.ddOpen = false
+				a.ddElasticOpen = false
 				a.updateHint()
 				a.dirtyMain = true
 				return
@@ -396,6 +424,18 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 			return
 		}
 		a.ddOpen = true
+		a.ddElasticOpen = false
+		a.dirtyMain = true
+	case rElastic.hit(x, y):
+		if a.running {
+			return
+		}
+		if _, ok := a.currentDisk(); !ok {
+			a.showInfo("提示", "请先在下拉框中选择磁盘")
+			return
+		}
+		a.ddElasticOpen = !a.ddElasticOpen
+		a.ddOpen = false
 		a.dirtyMain = true
 	case rExpand.hit(x, y):
 		if a.running {
@@ -670,8 +710,28 @@ func (a *App) loadDisks() error {
 		}
 	}
 	a.ddOpen = false
+	a.ddElasticOpen = false
+	if a.selectedDisk < 0 || a.selectedDisk >= len(a.disks) || a.elasticSel > len(a.disks[a.selectedDisk].Children) {
+		a.elasticSel = 0
+	}
 	a.updateHint()
 	return nil
+}
+
+func (a *App) elasticOptions() []string {
+	opts := []string{"不设置（不启用弹性分区扩容）"}
+	d, ok := a.currentDisk()
+	if !ok {
+		return opts
+	}
+	for _, p := range d.Children {
+		fs := p.FSType
+		if fs == "" {
+			fs = "未知"
+		}
+		opts = append(opts, fmt.Sprintf("%s  (%s, %s)", p.Path, fs, fmtSize(p.Size)))
+	}
+	return opts
 }
 
 func (a *App) onRefresh() {
@@ -985,11 +1045,22 @@ func (a *App) onBackup() {
 	a.pathE.set(target)
 	a.updateHint()
 
-	msg := fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n\n备份过程请勿断电或拔出磁盘。",
-		d.Path, fmtSize(d.Size), len(d.Children), target)
+	elasticN := 0
+	elasticDesc := "不设置"
+	if a.elasticSel > 0 && a.elasticSel <= len(d.Children) {
+		ep := d.Children[a.elasticSel-1]
+		elasticN = ep.PartN
+		fs := ep.FSType
+		if fs == "" {
+			fs = "未知"
+		}
+		elasticDesc = fmt.Sprintf("%s (%s)", ep.Path, fs)
+	}
+	msg := fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n弹性分区: %s\n\n备份过程请勿断电或拔出磁盘。",
+		d.Path, fmtSize(d.Size), len(d.Children), target, elasticDesc)
 	if exists {
-		msg = fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n\n目标镜像已存在，开始备份将覆盖它！\n备份过程请勿断电或拔出磁盘。",
-			d.Path, fmtSize(d.Size), len(d.Children), target)
+		msg = fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n弹性分区: %s\n\n目标镜像已存在，开始备份将覆盖它！\n备份过程请勿断电或拔出磁盘。",
+			d.Path, fmtSize(d.Size), len(d.Children), target, elasticDesc)
 	}
 	a.modal = &modal{
 		kind: mConfirm, title: "确认备份", msg: msg,
@@ -1001,7 +1072,7 @@ func (a *App) onBackup() {
 					return
 				}
 			}
-			a.startOp("backup", d, target, nil)
+			a.startOp("backup", d, target, nil, elasticN)
 		},
 	}
 	a.focusField = 0
@@ -1045,7 +1116,23 @@ func (a *App) onRestore() {
 	}
 	msg := fmt.Sprintf("镜像文件: %s\n镜像源盘: %s (%s，%d 个分区)\n目标磁盘: %s (%s)\n\n警告：恢复将清空目标磁盘上的全部数据，且无法撤销！",
 		filepath.Base(path), h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions), d.Path, fmtSize(d.Size))
-	if a.expand {
+	elasticPath := ""
+	for _, p := range h.Partitions {
+		if p.Elastic {
+			elasticPath = p.Path
+			break
+		}
+	}
+	if elasticPath != "" {
+		if d.Size > h.DiskBytes {
+			msg += fmt.Sprintf("\n\n镜像弹性分区: %s，恢复后将自动扩容到目标盘剩余空间（必要时后续分区相应右移）。", elasticPath)
+		} else {
+			msg += fmt.Sprintf("\n\n镜像弹性分区: %s，但目标盘没有多余空间，将跳过扩容。", elasticPath)
+		}
+		if !a.expand {
+			msg += "\n已取消勾选自动扩容，本次不会扩容。"
+		}
+	} else if a.expand {
 		if d.Size > h.DiskBytes {
 			msg += "\n\n已勾选扩容：恢复完成后将把最后一个分区及其文件系统扩展到目标盘剩余空间。"
 		} else {
@@ -1056,7 +1143,7 @@ func (a *App) onRestore() {
 		kind: mConfirm, title: "确认恢复", msg: msg,
 		okText: "确认恢复", cancelText: "取消", danger: true,
 		onOK: func() {
-			a.startOp("restore", d, path, h)
+			a.startOp("restore", d, path, h, 0)
 		},
 	}
 	a.focusField = 0
@@ -1067,7 +1154,7 @@ func (a *App) post(fn func()) {
 	a.ui <- fn
 }
 
-func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader) {
+func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elasticN int) {
 	cli, err := findCLI()
 	if err != nil {
 		a.showErr("无法启动", err.Error())
@@ -1082,13 +1169,25 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 	expand := kind == "restore" && a.expand
 	if kind == "backup" {
 		args = []string{"backup", d.Path, path}
+		if elasticN > 0 {
+			args = append(args, "--elastic", strconv.Itoa(elasticN))
+		}
 	} else {
 		totalStages = 1 + len(h.Partitions)
 		if expand {
 			totalStages++
 		}
 		args = []string{"restore", path, d.Path}
-		if expand {
+		hasElastic := false
+		for _, p := range h.Partitions {
+			if p.Elastic {
+				hasElastic = true
+				break
+			}
+		}
+		if !expand {
+			args = append(args, "--no-expand")
+		} else if !hasElastic {
 			args = append(args, "--expand")
 		}
 		title = "正在恢复镜像到 " + d.Path

@@ -49,21 +49,26 @@ GOARCH=loong64 ./scripts/build.sh all        # 交叉编译 loong64
 ```sh
 dimg list                                  # 列出块设备
 dimg info /dev/sda                         # 查看整盘元数据（lsblk + sfdisk）
-dimg backup /dev/sda /mnt/disk/sda.dimg    # 备份整盘（源盘分区需全部未挂载）
-dimg verify /mnt/disk/sda.dimg             # 校验结构与各段 SHA-256
-dimg restore /mnt/disk/sda.dimg /dev/sdb            # 恢复到目标整盘（需二次确认）
-dimg restore /mnt/disk/sda.dimg /dev/sdb --expand   # 恢复并把最后分区扩容到目标盘剩余空间
+dimg backup /dev/sda /mnt/disk/sda.dimg               # 备份整盘（源盘分区需全部未挂载）
+dimg backup /dev/sda /mnt/disk/sda.dimg --elastic 2   # 备份并指定分区 2 为弹性分区
+dimg verify /mnt/disk/sda.dimg                        # 校验结构与各段 SHA-256
+dimg restore /mnt/disk/sda.dimg /dev/sdb              # 恢复到目标整盘（需二次确认）
+dimg restore /mnt/disk/sda.dimg /dev/sdb --expand     # 扩容最后一个分区（无弹性分区时）
+dimg restore /mnt/disk/sda.dimg /dev/sdb --no-expand  # 禁用自动扩容（忽略弹性分区标记）
 ```
 
 - `backup` / `restore` 需要 root；目标镜像已存在时拒绝覆盖；失败自动清理 `.partial`
 - 备份过程默认静默，`DIMG_VERBOSE=1` 可透传 partclone 原始输出（GUI 自动开启）
 - 仅支持整盘备份/恢复，目标盘容量需 ≥ 镜像容量，不支持缩容
-- `--expand`：恢复完成后将磁盘**最后一个分区**扩展到目标盘末尾，并扩容其文件系统（不会影响其他分区）
 
-### 扩容（`--expand`）
+### 弹性分区与扩容
 
-- 适用：目标盘比镜像大（或最后一个分区后面有未分配空间）
-- 仅支持 GPT / MBR 的最后一个主分区；包含扩展分区的 MBR 磁盘不支持
+- 备份时用 `--elastic <分区号|分区路径>`（如 `--elastic 2` 或 `--elastic /dev/sda2`）指定一个**弹性分区**，记录在镜像头中
+- 弹性分区可以是**任意主分区**（GPT 分区或 MBR 1–4 号主分区），文件系统需支持扩容（见下表）
+- 恢复时若镜像带弹性分区，自动把该分区扩展到目标盘末尾剩余空间，无需额外参数；`--no-expand` 可禁用
+- 未标记弹性分区的镜像可用 `--expand` 扩容最后一个分区
+- 扩容方式：目标盘尾部多出的空间 Δ 全部分配给弹性分区；弹性分区之后的其它分区整体右移 Δ，大小与文件系统不变（数据仍从镜像按新位置写入），仅弹性分区做文件系统扩容
+- 限制：仅支持 GPT / 不含扩展分区的 MBR；MBR 分区不得超过 2TiB；后续分区右移后，极少数按固定扇区号寻址的引导或启动配置（老式 bootloader、部分双系统 BCD 等）可能失效
 - 支持的文件系统及所需工具：
 
   | 文件系统 | 方式 | 所需工具 |
@@ -74,7 +79,7 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb --expand   # 恢复并把最后分区�
   | btrfs | 临时挂载后 `btrfs filesystem resize max` | `mount`、`umount`、`btrfs` |
   | swap | 按原 UUID `mkswap` 重建 | `mkswap` |
 
-- 其余文件系统（vfat/exfat 等）不支持自动扩容，会在写入前直接报错
+- 其余文件系统（vfat/exfat 等）不支持自动扩容，备份标记或恢复时会在写入前直接报错
 - 缺少所需工具时同样在写入前报错；扩容失败时已恢复的分区数据不受影响，可手动扩容
 
 ## 镜像格式（DIMG v1，`.dimg`）
@@ -95,7 +100,7 @@ DIMG0001(8B) | header JSON | __disk_head__ | 分区 payload ×N | DIMGEND1(8B) |
 
 ## 图形界面
 
-下拉选择磁盘 → 输入 / 粘贴 / 浏览选择镜像路径 → 备份或恢复，带确认弹窗、进度条、已用时、日志与取消。恢复时可勾选“恢复时扩容最后一个分区到目标盘剩余空间”（等价于 `--expand`）。浏览窗口支持路径跳转、目录 / `.dimg` 列表、方向键与 Tab 操作。
+下拉选择磁盘 → 输入 / 粘贴 / 浏览选择镜像路径 → 备份或恢复，带确认弹窗、进度条、已用时、日志与取消。主界面提供“弹性分区”下拉框（备份时写入镜像，可选任意主分区）以及“恢复时自动扩容到目标盘剩余空间”勾选项（默认开启；取消勾选等价于 `--no-expand`）。浏览窗口支持路径跳转、目录 / `.dimg` 列表、方向键与 Tab 操作。
 
 运行时要求：X11 显示服务、CJK 字体（`Noto Sans CJK`），`dimg` 与 `dimg-gui` 放同一目录（或 `dimg` 在 `PATH` / `/mnt/disk`）。暂不支持中文输入法（IME），中文路径可通过粘贴或浏览选择。
 
@@ -107,7 +112,8 @@ DIMG0001(8B) | header JSON | __disk_head__ | 分区 payload ×N | DIMGEND1(8B) |
 
 ## 限制
 
-- 仅整盘备份/恢复；无单分区、增量或缩容恢复；扩容仅支持最后一个分区
+- 仅整盘备份/恢复；无单分区、增量或缩容恢复
+- 扩容仅支持主分区（不支持 MBR 扩展/逻辑分区）；中间分区扩容会右移其后的分区
 - swap 及缺少 partclone 的分区按 raw 备份（包含空闲区域）
 - 不支持加密与远程传输；恢复后未用块可能残留旧数据
 - GUI 仅支持 X11、固定窗口尺寸
