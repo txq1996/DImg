@@ -363,13 +363,17 @@ func drawButton(c *canvas, r rect, label string, style int, disabled bool) {
 }
 
 func drawEntry(c *canvas, r rect, e *entry, focused bool, placeholder string, px int) {
+	drawEntryPad(c, r, e, focused, placeholder, px, 0)
+}
+
+func drawEntryPad(c *canvas, r rect, e *entry, focused bool, placeholder string, px, rightPad int) {
 	border := colBorder
 	if focused {
 		border = colAccent
 	}
 	c.rbox(r.x, r.y, r.w, r.h, 6, colInput, border)
 	innerX := r.x + 10
-	innerW := r.w - 20
+	innerW := r.w - 20 - rightPad
 	if innerW < 4 {
 		return
 	}
@@ -653,7 +657,7 @@ func (a *App) renderBackupTab(c *canvas) {
 			eb = colAccent
 		}
 		c.rbox(rElastic.x, rElastic.y, rElastic.w, rElastic.h, 6, colInput, eb)
-		eText := "不设置（不自动扩容）"
+		eText := "不设置"
 		eCol := colMuted
 		if opts := a.elasticOptions(); len(opts) > 0 {
 			sel := a.elasticSel

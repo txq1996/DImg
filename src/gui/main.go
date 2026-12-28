@@ -88,15 +88,15 @@ type App struct {
 	advRestore bool // 恢复：高级选项开关（默认关闭）
 	tab        int  // 0 备份 1 恢复 2 修改
 
-	editHeader          *imageHeader
-	editPath            string
-	editEntries         []entry
-	editGrowEligible    []bool
-	editElasticEligible []bool
-	editElasticIdx      int
-	editFocusIdx        int
-	editScroll          int
-	editErr             string
+	editHeader       *imageHeader
+	editPath         string
+	editEntries      []entry
+	editGrowEligible []bool
+	editElasticIdx   int
+	editFocusIdx     int
+	editGrowOpen     int
+	editScroll       int
+	editErr          string
 
 	notice    string
 	noticeErr bool
@@ -156,6 +156,7 @@ func main() {
 		expand:         true,
 		editElasticIdx: -1,
 		editFocusIdx:   -1,
+		editGrowOpen:   -1,
 		ui:             make(chan func(), 512),
 		evCh:           make(chan evMsg, 128),
 		clipProp:       intern(conn, "_DIMG_PASTE"),
@@ -881,7 +882,7 @@ func (a *App) selectedElasticPart() (partitionInfo, bool) {
 }
 
 func (a *App) elasticOptions() []string {
-	opts := []string{"不设置（不自动扩容）"}
+	opts := []string{"不设置"}
 	for i, p := range a.elasticCandidates() {
 		fs := p.FSType
 		if fs == "" {

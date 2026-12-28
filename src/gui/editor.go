@@ -12,9 +12,44 @@ import (
 )
 
 const (
-	edRowStep = 40
-	edRowH    = 36
+	edRowStep   = 40
+	edRowH      = 36
+	edGrowItemH = 32
 )
+
+type editGrowOption struct {
+	label   string
+	value   string // 写入输入框的值；空表示不扩容
+	elastic bool   // 选择“剩余空间”（弹性分区）
+}
+
+var editGrowOptions = []editGrowOption{
+	{label: "不扩容"},
+	{label: "剩余空间", elastic: true},
+	{label: "+10G", value: "+10G"},
+	{label: "+5G", value: "+5G"},
+	{label: "+1G", value: "+1G"},
+	{label: "+100M", value: "+100M"},
+}
+
+func normGrowValue(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(strings.TrimPrefix(s, "+"))
+	if s == "0" {
+		return ""
+	}
+	return strings.ToUpper(s)
+}
+
+func editGrowOptionActive(elastic bool, text string, opt editGrowOption) bool {
+	if opt.elastic {
+		return elastic
+	}
+	if elastic {
+		return false
+	}
+	return normGrowValue(text) == normGrowValue(opt.value)
+}
 
 func guiExpandableFS(fs string) bool {
 	switch fs {
@@ -47,12 +82,31 @@ func (a *App) editSaveRect() rect {
 }
 
 func (a *App) editRowGrowRect(rowY int) rect {
-	ex := a.winW - 20 - 128
-	return rect{ex - 16 - 136, rowY + 3, 136, 30}
+	return rect{a.winW - 36 - 168, rowY + 3, 168, 30}
 }
 
-func (a *App) editRowElasticRect(rowY int) rect {
-	return rect{a.winW - 20 - 128, rowY + 3, 128, 30}
+func (a *App) editRowGrowArrowRect(rowY int) rect {
+	r := a.editRowGrowRect(rowY)
+	return rect{r.x + r.w - 28, r.y + 1, 26, r.h - 2}
+}
+
+func (a *App) editGrowListRect(rowY int) rect {
+	anchor := a.editRowGrowRect(rowY)
+	h := len(editGrowOptions)*edGrowItemH + 4
+	y := anchor.y + anchor.h + 2
+	if y+h > a.winH-12 {
+		y = anchor.y - 2 - h
+	}
+	if y < 12 {
+		y = 12
+	}
+	if y+h > a.winH-12 {
+		h = a.winH - 12 - y
+	}
+	if h < 24 {
+		h = 24
+	}
+	return rect{anchor.x, y, anchor.w, h}
 }
 
 func (a *App) editRowsVisible() int {
@@ -80,9 +134,9 @@ func (a *App) loadEditTab() {
 	a.editHeader = nil
 	a.editEntries = nil
 	a.editGrowEligible = nil
-	a.editElasticEligible = nil
 	a.editElasticIdx = -1
 	a.editFocusIdx = -1
+	a.editGrowOpen = -1
 	a.editScroll = 0
 	a.editPath = path
 	a.editErr = ""
@@ -108,16 +162,13 @@ func (a *App) loadEditTab() {
 	n := len(h.Partitions)
 	a.editEntries = make([]entry, n)
 	a.editGrowEligible = make([]bool, n)
-	a.editElasticEligible = make([]bool, n)
 	for i, p := range h.Partitions {
 		if p.Elastic {
 			a.editElasticIdx = i
 		}
 		fsOK := guiExpandableFS(p.FSType)
 		// 与 CLI 规则一致：partclone 备份的分区可调大小；swap 无需保留内容，raw 备份同样支持。
-		sizeOK := fsOK && (p.Payload == "part" || p.FSType == "swap")
-		a.editElasticEligible[i] = sizeOK
-		a.editGrowEligible[i] = sizeOK
+		a.editGrowEligible[i] = fsOK && (p.Payload == "part" || p.FSType == "swap")
 		if p.GrowBytes > 0 {
 			a.editEntries[i].set(formatGrowBytes(p.GrowBytes))
 		}
@@ -135,6 +186,7 @@ func (a *App) switchTab(tab int) {
 	a.ddElasticOpen = false
 	a.focusField = 0
 	a.editFocusIdx = -1
+	a.editGrowOpen = -1
 	a.notice = ""
 	a.noticeErr = false
 	a.layoutMain()
@@ -161,10 +213,12 @@ func (a *App) cycleEditFocus(dir int) {
 	for j, idx := range elig {
 		if idx == a.editFocusIdx {
 			a.editFocusIdx = elig[(j+dir+len(elig))%len(elig)]
+			a.editGrowOpen = -1
 			a.dirtyMain = true
 			return
 		}
 	}
+	a.editGrowOpen = -1
 	if dir < 0 {
 		a.editFocusIdx = elig[len(elig)-1]
 	} else {
@@ -174,6 +228,14 @@ func (a *App) cycleEditFocus(dir int) {
 }
 
 func (a *App) editEntryKey(ks xproto.Keysym, ctrl, shift bool) {
+	if a.editGrowOpen >= 0 {
+		if ks == ksEscape {
+			a.editGrowOpen = -1
+			a.dirtyMain = true
+			return
+		}
+		a.editGrowOpen = -1
+	}
 	if a.editFocusIdx < 0 || a.editFocusIdx >= len(a.editEntries) {
 		return
 	}
@@ -202,8 +264,27 @@ func (a *App) editEntryKey(ks xproto.Keysym, ctrl, shift bool) {
 	}
 }
 
+func (a *App) applyEditGrowOption(idx int, opt editGrowOption) {
+	if idx < 0 || idx >= len(a.editEntries) {
+		return
+	}
+	if opt.elastic {
+		a.editElasticIdx = idx
+		a.editEntries[idx].set("")
+	} else {
+		if a.editElasticIdx == idx {
+			a.editElasticIdx = -1
+		}
+		a.editEntries[idx].set(opt.value)
+	}
+	a.editFocusIdx = -1
+	a.editGrowOpen = -1
+	a.dirtyMain = true
+}
+
 func (a *App) editTabClick(x, y int, btn xproto.Button) {
 	if btn == 4 || btn == 5 {
+		a.editGrowOpen = -1
 		visible := a.editRowsVisible()
 		maxScroll := 0
 		if a.editHeader != nil {
@@ -227,6 +308,25 @@ func (a *App) editTabClick(x, y int, btn xproto.Button) {
 		return
 	}
 	if btn != 1 {
+		return
+	}
+	if a.editGrowOpen >= 0 {
+		if a.editHeader != nil {
+			row := a.editGrowOpen - a.editScroll
+			if row >= 0 && row < a.editRowsVisible() {
+				rowY := edListTopY + row*edRowStep
+				listR := a.editGrowListRect(rowY)
+				if listR.hit(x, y) {
+					optIdx := (y - (listR.y + 2)) / edGrowItemH
+					if optIdx >= 0 && optIdx < len(editGrowOptions) && listR.y+2+optIdx*edGrowItemH+edGrowItemH <= listR.y+listR.h {
+						a.applyEditGrowOption(a.editGrowOpen, editGrowOptions[optIdx])
+						return
+					}
+				}
+			}
+		}
+		a.editGrowOpen = -1
+		a.dirtyMain = true
 		return
 	}
 	a.editFocusIdx = -1
@@ -260,24 +360,14 @@ func (a *App) editTabClick(x, y int, btn xproto.Button) {
 		idx := a.editScroll + row
 		if row >= 0 && row < a.editRowsVisible() && idx >= 0 && idx < len(a.editHeader.Partitions) {
 			rowY := edListTopY + row*edRowStep
-			if a.editRowElasticRect(rowY).hit(x, y) {
-				if a.editElasticEligible[idx] {
-					if a.editElasticIdx == idx {
-						a.editElasticIdx = -1
-					} else {
-						a.editElasticIdx = idx
-						a.editEntries[idx].set("")
-						if a.editFocusIdx == idx {
-							a.editFocusIdx = -1
-						}
-					}
+			growR := a.editRowGrowRect(rowY)
+			if a.editGrowEligible[idx] && growR.hit(x, y) {
+				if idx == a.editElasticIdx || a.editRowGrowArrowRect(rowY).hit(x, y) {
+					a.editGrowOpen = idx
+				} else {
+					a.editFocusIdx = idx
+					a.editEntries[idx].caretFromX(fontBody, growR.x+10, x)
 				}
-				a.dirtyMain = true
-				return
-			}
-			if a.editGrowEligible[idx] && idx != a.editElasticIdx {
-				a.editFocusIdx = idx
-				a.editEntries[idx].caretFromX(14, a.editRowGrowRect(rowY).x+10, x)
 			}
 			a.dirtyMain = true
 			return
@@ -290,6 +380,7 @@ func (a *App) editorSave() {
 	if a.editHeader == nil || a.running {
 		return
 	}
+	a.editGrowOpen = -1
 	cli, err := findCLI()
 	if err != nil {
 		a.editErr = err.Error()
@@ -352,7 +443,6 @@ func (a *App) renderEditTab(c *canvas) {
 	rowX := 24
 	rowW := W - 48
 	growX := a.editRowGrowRect(0).x
-	elasticX := a.editRowElasticRect(0).x
 
 	if a.editHeader != nil {
 		h := a.editHeader
@@ -360,7 +450,6 @@ func (a *App) renderEditTab(c *canvas) {
 		c.text(fontSmall, 32, edInfoY, colMuted, fitText(fontSmall, info, W-56))
 		c.text(fontSmall, 32, edColHdrY, colMuted, "分区")
 		c.text(fontSmall, growX, edColHdrY, colMuted, "扩容大小")
-		c.text(fontSmall, elasticX, edColHdrY, colMuted, "自动扩容")
 
 		visible := a.editRowsVisible()
 		n := len(h.Partitions)
@@ -390,34 +479,23 @@ func (a *App) renderEditTab(c *canvas) {
 			c.text(fontBody, 36, vtop(fontBody, rowY, edRowH), colText, fitText(fontBody, label, growX-48))
 
 			growR := a.editRowGrowRect(rowY)
-			if a.editGrowEligible[idx] && idx != a.editElasticIdx {
-				drawEntry(c, growR, &a.editEntries[idx], a.editFocusIdx == idx, "+20G", fontBody)
+			if a.editGrowEligible[idx] {
+				open := a.editGrowOpen == idx
+				if idx == a.editElasticIdx {
+					border := colBorder
+					if open {
+						border = colAccent
+					}
+					c.rbox(growR.x, growR.y, growR.w, growR.h, 6, colInput, border)
+					c.text(fontBody, growR.x+10, vtop(fontBody, growR.y, growR.h), colText, "剩余空间")
+				} else {
+					drawEntryPad(c, growR, &a.editEntries[idx], a.editFocusIdx == idx || open, "不扩容 / 自定义", fontBody, 26)
+				}
+				drawTriangleDown(c, growR.x+growR.w-16, growR.y+growR.h/2, colMuted)
 			} else {
 				c.rbox(growR.x, growR.y, growR.w, growR.h, 6, colDisabled, colBorder)
-				txt := "不支持"
-				if a.editGrowEligible[idx] && idx == a.editElasticIdx {
-					txt = "—"
-				}
-				c.text(fontSmall, growR.x+10, vtop(fontSmall, growR.y, growR.h), colMuted, fitText(fontSmall, txt, growR.w-20))
+				c.text(fontSmall, growR.x+10, vtop(fontSmall, growR.y, growR.h), colMuted, fitText(fontSmall, "不支持", growR.w-20))
 			}
-
-			er := a.editRowElasticRect(rowY)
-			cb := rect{er.x, rowY + (edRowH-18)/2, 18, 18}
-			c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colInput, colBorder)
-			if idx == a.editElasticIdx {
-				c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colAccent, colAccent)
-				for k := 0; k < 4; k++ {
-					c.fill(cb.x+4+k, cb.y+9+k, 2, 2, colWhite)
-				}
-				for k := 0; k < 7; k++ {
-					c.fill(cb.x+8+k, cb.y+12-k, 2, 2, colWhite)
-				}
-			}
-			ecol := colText
-			if !a.editElasticEligible[idx] {
-				ecol = colMuted
-			}
-			c.text(fontBody, cb.x+26, vtop(fontBody, rowY, edRowH), ecol, "自动扩容")
 		}
 		if n > visible {
 			trackX := W - 18
@@ -440,4 +518,37 @@ func (a *App) renderEditTab(c *canvas) {
 		drawButton(c, a.editSaveRect(), "保存", btnPrimary, a.running)
 	}
 	a.drawEditFooter(c, a.editSaveRect().x)
+	a.drawEditGrowDropdown(c)
+}
+
+func (a *App) drawEditGrowDropdown(c *canvas) {
+	if a.editHeader == nil || a.editGrowOpen < 0 {
+		return
+	}
+	idx := a.editGrowOpen
+	if idx < 0 || idx >= len(a.editHeader.Partitions) {
+		return
+	}
+	row := idx - a.editScroll
+	if row < 0 || row >= a.editRowsVisible() {
+		return
+	}
+	rowY := edListTopY + row*edRowStep
+	listR := a.editGrowListRect(rowY)
+	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
+	elastic := idx == a.editElasticIdx
+	text := ""
+	if idx < len(a.editEntries) {
+		text = a.editEntries[idx].text
+	}
+	for i, opt := range editGrowOptions {
+		iy := listR.y + 2 + i*edGrowItemH
+		if iy+edGrowItemH > listR.y+listR.h {
+			break
+		}
+		if editGrowOptionActive(elastic, text, opt) {
+			c.rrect(listR.x+2, iy, listR.w-4, edGrowItemH, 4, colPanelHi)
+		}
+		c.text(fontBody, listR.x+10, vtop(fontBody, iy, edGrowItemH), colText, opt.label)
+	}
 }
