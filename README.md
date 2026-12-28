@@ -114,6 +114,14 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb   # 恢复到目标整盘（需二次�
 - 恢复时仅校验镜像结构、结束标记与段数量，不做逐段哈希比对（完整性校验请用 `dimg verify`）
 - 不支持加密、远程传输；镜像需保存在外部磁盘或网络挂载目录
 
+## CI 发布
+
+推送到 `main`（或手动触发 Actions）会自动：
+
+1. 在 Alpine 3.24 各架构 rootfs 中构建 `dimg` 与 `dimg-gui`（arm64 / loongarch64 通过 `qemu-user-static` 运行）
+2. 生成三个压缩包：`dimg-linux-amd64.tar.gz`、`dimg-linux-arm64.tar.gz`、`dimg-linux-loongarch64.tar.gz`（包内为 `dimg`、`dimg-gui`、`LICENSE`）以及 `SHA256SUMS`
+3. 覆盖唯一的 `latest` Release（旧 Release 与 `latest` tag 会先被删除）
+
 ## 许可
 
 [MIT](LICENSE)

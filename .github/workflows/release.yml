@@ -1,0 +1,143 @@
+name: Release
+
+# 推到 main 即构建 linux-amd64 / linux-arm64 / linux-loongarch64 三个架构的
+# tar.gz 包（含 dimg 与 dimg-gui），并覆盖唯一的 latest Release；也可手动触发。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 连续 push 时取消上一轮，避免旧 commit 的产物后发先至
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          # 用 qemu-user-static：它的 binfmt 配置指向 /usr/libexec/qemu-binfmt/*-binfmt-P
+          # （静态、带 P 标志），chroot 进 aarch64/loongarch64 才能执行 /sbin/apk。
+          # 动态版 qemu-user 在 chroot 里找不到宿主机的 ld-linux，会报
+          # "chroot: failed to run command '/sbin/apk': No such file or directory"。
+          # 注册由 systemd-binfmt 负责，装完必须重载才会生效。
+          sudo systemctl restart systemd-binfmt || true
+          for a in aarch64 loongarch64; do
+            f="/proc/sys/fs/binfmt_misc/qemu-$a"
+            if [ ! -e "$f" ] || ! grep -q '^enabled' "$f"; then
+              echo "::error::binfmt for $a is not registered"
+              exit 1
+            fi
+            grep '^interpreter' "$f"
+          done
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+
+      - name: Build packages
+        run: |
+          set -euo pipefail
+          ALPINE_VER=3.24.4
+          ALPINE_BRANCH=v3.24
+          MIRROR="${MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
+          mkdir -p dist
+
+          build_arch() {
+            pkg_arch="$1"     # 产物命名: amd64 / arm64 / loongarch64
+            alpine_arch="$2"  # Alpine 架构名: x86_64 / aarch64 / loongarch64
+            work="/tmp/dimg-build-$pkg_arch"
+            rootfs="$work/rootfs"
+            stage="$work/stage"
+            rm -rf "$work"
+            mkdir -p "$work/out" "$rootfs" "$stage"
+
+            echo "==> [$pkg_arch] download alpine minirootfs ($alpine_arch)"
+            curl -fsSL -o "$work/rootfs.tar.gz" \
+              "$MIRROR/$ALPINE_BRANCH/releases/$alpine_arch/alpine-minirootfs-$ALPINE_VER-$alpine_arch.tar.gz"
+            sudo tar -xzf "$work/rootfs.tar.gz" -C "$rootfs"
+            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "$rootfs/etc/resolv.conf" >/dev/null
+
+            sudo mkdir -p "$rootfs/root/src" "$rootfs/root/out"
+            sudo cp dimg.go go.mod LICENSE "$rootfs/root/src/"
+            sudo cp -r gui "$rootfs/root/src/gui"
+
+            sudo mount -t proc proc "$rootfs/proc"
+            sudo mount --bind /dev "$rootfs/dev"
+            echo "==> [$pkg_arch] apk add toolchain + build"
+            sudo chroot "$rootfs" /bin/sh -c '
+              set -e
+              export HOME=/root
+              export GOMAXPROCS=4
+              apk add --no-cache ca-certificates go gcc musl-dev pkgconf \
+                libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libxxf86vm-dev \
+                mesa-dev wayland-dev wayland-protocols libxkbcommon-dev >/tmp/apk.log 2>&1 \
+                || { tail -80 /tmp/apk.log; exit 1; }
+
+              cd /root/src
+              echo "==> [$0] build dimg"
+              CGO_ENABLED=0 go build -p=4 -trimpath -ldflags="-s -w" -o /root/out/dimg dimg.go
+
+              echo "==> [$0] build dimg-gui"
+              cd /root/src/gui
+              CGO_ENABLED=1 go build -p=4 -trimpath -ldflags="-s -w" -o /root/out/dimg-gui .
+            ' "$pkg_arch"
+            sudo umount "$rootfs/dev" || true
+            sudo umount "$rootfs/proc" || true
+
+            cp "$work/out/dimg" "$work/out/dimg-gui" "$stage/"
+            cp LICENSE "$stage/"
+            tar -C "$stage" -czf "dist/dimg-linux-$pkg_arch.tar.gz" dimg dimg-gui LICENSE
+            ls -lh "$work/out" "dist/dimg-linux-$pkg_arch.tar.gz"
+            rm -rf "$work"
+          }
+
+          build_arch amd64 x86_64
+          build_arch arm64 aarch64
+          build_arch loongarch64 loongarch64
+
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          ls -lh dist
+
+      - name: Replace latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 只保留一个 release：旧 latest 连 tag 一起删，保证新 tag 指向本次提交
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          # 兜底：release 已不在但 tag 还残留时，单独删掉远端 tag
+          git push origin :refs/tags/latest 2>/dev/null || true
+          # 其余历史 release 一并清掉（只删 release，不动 git 标签）
+          gh release list --limit 100 --json tagName --jq '.[].tagName' |
+          while read -r t; do
+            [ -n "$t" ] || continue
+            echo "removing old release $t"
+            gh release delete "$t" --yes 2>/dev/null || true
+          done
+          gh release create latest dist/*.tar.gz dist/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "dimg latest (${GITHUB_SHA::7})" \
+            --notes "自动构建，每次 main 更新覆盖同一个 latest release。
+
+          提交：${GITHUB_SHA}
+          构建时间 (UTC)：$(date -u +%FT%TZ)
+          运行记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          附件为 linux-amd64 / linux-arm64 / linux-loongarch64 三个架构的 tar.gz 包，
+          每个包内含 dimg（静态 CLI）与 dimg-gui（Alpine/musl 图形界面）及 LICENSE。" \
+            --latest
