@@ -4,7 +4,8 @@ name: Release
 # tar.gz 包（含 dimg 与 dimg-gui），并覆盖唯一的 latest Release；也可手动触发。
 on:
   push:
-    branches: [main]
+    # 仓库默认分支是 master；同时兼容改名为 main 的情况
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -72,7 +73,7 @@ jobs:
             sudo mount -t proc proc "$rootfs/proc"
             sudo mount --bind /dev "$rootfs/dev"
             echo "==> [$pkg_arch] apk add toolchain + build"
-            sudo chroot "$rootfs" /bin/sh -c '
+            if ! sudo chroot "$rootfs" /bin/sh -c '
               set -e
               export HOME=/root
               export GOMAXPROCS=4
@@ -88,15 +89,21 @@ jobs:
               echo "==> [$0] build dimg-gui"
               cd /root/src/gui
               CGO_ENABLED=1 go build -p=4 -trimpath -ldflags="-s -w" -o /root/out/dimg-gui .
-            ' "$pkg_arch"
+            ' "$pkg_arch"; then
+              sudo umount "$rootfs/dev" || true
+              sudo umount "$rootfs/proc" || true
+              echo "::error::[$pkg_arch] build failed in chroot"
+              exit 1
+            fi
             sudo umount "$rootfs/dev" || true
             sudo umount "$rootfs/proc" || true
 
-            cp "$work/out/dimg" "$work/out/dimg-gui" "$stage/"
+            # chroot 内的 /root/out 对应宿主机的 $rootfs/root/out
+            cp "$rootfs/root/out/dimg" "$rootfs/root/out/dimg-gui" "$stage/"
             cp LICENSE "$stage/"
             # 固定包内结构：根目录下 dimg / dimg-gui / LICENSE；用 gzip -9 尽量减小发布包体积
             tar -C "$stage" -cf - dimg dimg-gui LICENSE | gzip -9 > "dist/dimg-linux-$pkg_arch.tar.gz"
-            ls -lh "$work/out" "dist/dimg-linux-$pkg_arch.tar.gz"
+            ls -lh "$stage" "dist/dimg-linux-$pkg_arch.tar.gz"
             rm -rf "$work"
           }
 
