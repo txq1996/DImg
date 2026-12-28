@@ -675,7 +675,7 @@ func verify(image string) error {
 	}
 }
 
-func restore(image, target string) error {
+func restore(image, target string, expand bool) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("恢复操作需要 root 权限")
 	}
@@ -709,6 +709,20 @@ func restore(image, target string) error {
 	if targetSize < h.DiskBytes {
 		return fmt.Errorf("目标盘容量不足: 需要 %d，实际 %d 字节", h.DiskBytes, targetSize)
 	}
+	var plan *expandPlan
+	if expand {
+		p, err := planExpand(h, target, targetSize)
+		if err != nil {
+			return err
+		}
+		if p == nil {
+			fmt.Println("目标盘没有多余空间，跳过扩容。")
+		} else {
+			plan = p
+			fmt.Printf("扩容计划：分区 %s 从 %s 扩展到 %s（%s）\n",
+				plan.part.Path, humanSize(plan.oldSize*plan.sectorSize), humanSize(plan.newSize*plan.sectorSize), plan.part.FSType)
+		}
+	}
 	fmt.Printf("警告：即将覆盖目标磁盘 %s，容量 %d 字节\n", target, targetSize)
 	fmt.Print("输入目标磁盘路径以确认: ")
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -730,11 +744,14 @@ func restore(image, target string) error {
 
 	// Recreate the partition table after restoring the first MiB so GPT/MBR metadata is valid.
 	dump := strings.ReplaceAll(h.PartitionMap, h.SourceDisk, target)
+	if plan != nil {
+		dump = plan.newDump
+	}
 	if _, err := runInput("sfdisk", []string{"--force", target}, []byte(dump)); err != nil {
 		return err
 	}
-	if err := exec.Command("partprobe", target).Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "提示: partprobe 未成功: %v\n", err)
+	if err := reloadPartitions(target); err != nil {
+		fmt.Fprintf(os.Stderr, "提示: 重新读取分区表未成功: %v\n", err)
 	}
 	for _, p := range h.Partitions {
 		name, err := readPayloadHeader(f)
@@ -750,13 +767,17 @@ func restore(image, target string) error {
 			return fmt.Errorf("分区 %s 缺少分区编号", p.Path)
 		}
 		// Resolve target partition path by partition number, preserving nvme/mmc naming.
-		tp := target + strconv.Itoa(p.PartN)
-		base := filepath.Base(target)
-		if len(base) > 0 && base[len(base)-1] >= '0' && base[len(base)-1] <= '9' {
-			tp = target + "p" + strconv.Itoa(p.PartN)
-		}
+		tp := partitionNode(target, p.PartN)
 		if err := waitDevice(tp, 10*time.Second); err != nil {
 			return err
+		}
+		if plan != nil && p.PartN == plan.part.PartN {
+			szOut, e := runOutput("blockdev", "--getsize64", tp)
+			if e == nil {
+				if sz, e2 := strconv.ParseUint(strings.TrimSpace(string(szOut)), 10, 64); e2 == nil && sz < plan.newSize*plan.sectorSize {
+					return fmt.Errorf("分区表已更新但目标分区大小未生效（%s 当前 %d 字节）", tp, sz)
+				}
+			}
 		}
 		fmt.Printf("恢复 %s -> %s\n", p.Path, tp)
 		if err := restorePayloadToPartition(f, name, tp); err != nil {
@@ -778,12 +799,351 @@ func restore(image, target string) error {
 	if !ft.Complete || len(ft.Payloads) != len(h.Partitions)+1 {
 		return fmt.Errorf("镜像未完成或数据段数量不匹配")
 	}
-	if err := exec.Command("partprobe", target).Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "提示: partprobe 未成功: %v\n", err)
+	if err := reloadPartitions(target); err != nil {
+		fmt.Fprintf(os.Stderr, "提示: 重新读取分区表未成功: %v\n", err)
 	}
 	_ = exec.Command("sync").Run()
+	if plan != nil {
+		tp := partitionNode(target, plan.part.PartN)
+		fmt.Printf("扩容文件系统 %s (%s)...\n", tp, plan.part.FSType)
+		if err := plan.grow(tp); err != nil {
+			return fmt.Errorf("分区数据已恢复，但扩容失败: %w（可手动扩容该分区文件系统）", err)
+		}
+		_ = exec.Command("partprobe", target).Run()
+		_ = exec.Command("sync").Run()
+		fmt.Printf("扩容完成：%s 已扩展到 %s\n", tp, humanSize(plan.newSize*plan.sectorSize))
+	}
 	fmt.Println("恢复完成。请检查启动模式、EFI 启动项及目标机器硬件兼容性。")
 	return nil
+}
+
+func partitionNode(disk string, partN int) string {
+	base := filepath.Base(disk)
+	if len(base) > 0 && base[len(base)-1] >= '0' && base[len(base)-1] <= '9' {
+		return disk + "p" + strconv.Itoa(partN)
+	}
+	return disk + strconv.Itoa(partN)
+}
+
+func reloadPartitions(disk string) error {
+	if err := exec.Command("partprobe", disk).Run(); err == nil {
+		return nil
+	}
+	if _, err := runOutput("blockdev", "--rereadpt", disk); err != nil {
+		return err
+	}
+	return nil
+}
+
+func humanSize(n uint64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := uint64(unit), 0
+	for v := n / unit; v >= unit && exp < 4; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.2f %s", float64(n)/float64(div), []string{"KiB", "MiB", "GiB", "TiB", "PiB"}[exp])
+}
+
+// expandPlan 描述对目标盘最后一个分区的扩容方案。
+type expandPlan struct {
+	part       Partition
+	sectorSize uint64
+	oldSize    uint64 // 旧分区大小（扇区）
+	newSize    uint64 // 新分区大小（扇区）
+	action     string // 文件系统扩容方式: ext / ntfs / xfs / btrfs / swap
+	newDump    string // 已替换目标盘路径并调整过最后一个分区大小的 sfdisk 脚本
+}
+
+type dumpPart struct {
+	line  string
+	start uint64
+	size  uint64
+	ptype string
+}
+
+func parseDumpPart(line string) (dumpPart, bool) {
+	idx := strings.Index(line, ":")
+	if idx < 0 {
+		return dumpPart{}, false
+	}
+	rest := line[idx+1:]
+	hasStart, hasSize := false, false
+	var d dumpPart
+	d.line = line
+	for _, f := range strings.Split(rest, ",") {
+		k, v, ok := strings.Cut(f, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(strings.ToLower(k))
+		v = strings.TrimSpace(v)
+		switch k {
+		case "start":
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return dumpPart{}, false
+			}
+			d.start = n
+			hasStart = true
+		case "size":
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return dumpPart{}, false
+			}
+			d.size = n
+			hasSize = true
+		case "type":
+			d.ptype = strings.ToLower(v)
+		}
+	}
+	if !hasStart || !hasSize {
+		return dumpPart{}, false
+	}
+	return d, true
+}
+
+// replaceDumpPartSize 替换 sfdisk 输出行中的 size= 数值（保留原有空白对齐）。
+func replaceDumpPartSize(line string, newSize uint64) (string, bool) {
+	idx := strings.Index(line, "size=")
+	if idx < 0 {
+		return line, false
+	}
+	numStart := idx + len("size=")
+	for numStart < len(line) && (line[numStart] == ' ' || line[numStart] == '\t') {
+		numStart++
+	}
+	numEnd := numStart
+	for numEnd < len(line) && line[numEnd] >= '0' && line[numEnd] <= '9' {
+		numEnd++
+	}
+	if numEnd == numStart {
+		return line, false
+	}
+	return line[:numStart] + strconv.FormatUint(newSize, 10) + line[numEnd:], true
+}
+
+func expandFSTools(fs string) (string, []string, bool) {
+	switch fs {
+	case "ext2", "ext3", "ext4":
+		return "ext", []string{"e2fsck", "resize2fs"}, true
+	case "ntfs":
+		return "ntfs", []string{"ntfsresize"}, true
+	case "xfs":
+		return "xfs", []string{"xfs_growfs", "mount", "umount"}, true
+	case "btrfs":
+		return "btrfs", []string{"btrfs", "mount", "umount"}, true
+	case "swap":
+		return "swap", []string{"mkswap"}, true
+	default:
+		return "", nil, false
+	}
+}
+
+// planExpand 计算扩容方案：仅扩容磁盘上最后一个主分区，并扩展到目标盘末尾。
+// 返回 nil, nil 表示目标盘没有多余的可用空间（无需扩容）。
+func planExpand(h *Header, target string, targetSize uint64) (*expandPlan, error) {
+	if len(h.Partitions) == 0 {
+		return nil, fmt.Errorf("镜像没有分区信息，无法扩容")
+	}
+	label := ""
+	unitOK := false
+	var parts []dumpPart
+	for _, raw := range strings.Split(h.PartitionMap, "\n") {
+		line := strings.TrimRight(raw, "\r")
+		trim := strings.TrimSpace(line)
+		low := strings.ToLower(trim)
+		if strings.HasPrefix(low, "label:") {
+			label = strings.TrimSpace(trim[len("label:"):])
+			label = strings.ToLower(label)
+			continue
+		}
+		if strings.HasPrefix(low, "unit:") {
+			if strings.Contains(low, "sectors") {
+				unitOK = true
+			}
+			continue
+		}
+		if dp, ok := parseDumpPart(line); ok {
+			parts = append(parts, dp)
+		}
+	}
+	if label != "gpt" && label != "dos" {
+		return nil, fmt.Errorf("不支持的分区表类型: %q（仅支持 GPT / MBR）", label)
+	}
+	if !unitOK {
+		return nil, fmt.Errorf("分区表单位不是 sectors，无法自动扩容")
+	}
+	for _, dp := range parts {
+		switch dp.ptype {
+		case "5", "05", "f", "0f", "85":
+			return nil, fmt.Errorf("不支持扩容包含扩展分区的 MBR 磁盘")
+		}
+	}
+	if len(parts) != len(h.Partitions) {
+		return nil, fmt.Errorf("分区表信息与镜像头不一致（分区表 %d 个，镜像头 %d 个）", len(parts), len(h.Partitions))
+	}
+	byNode := make(map[string]dumpPart, len(parts))
+	for _, dp := range parts {
+		idx := strings.Index(dp.line, ":")
+		node := strings.TrimSpace(dp.line[:idx])
+		byNode[node] = dp
+	}
+	var lastP *Partition
+	var lastD dumpPart
+	for i := range h.Partitions {
+		p := &h.Partitions[i]
+		if p.PartN <= 0 {
+			return nil, fmt.Errorf("分区 %s 缺少分区编号，无法扩容", p.Path)
+		}
+		dp, ok := byNode[partitionNode(h.SourceDisk, p.PartN)]
+		if !ok {
+			return nil, fmt.Errorf("分区表中找不到分区 %s，无法扩容", p.Path)
+		}
+		if lastP == nil || dp.start > lastD.start {
+			lastP = p
+			lastD = dp
+		}
+	}
+	action, tools, ok := expandFSTools(lastP.FSType)
+	if !ok {
+		return nil, fmt.Errorf("最后一个分区 %s 的文件系统 %s 不支持自动扩容（支持 ext2/3/4、ntfs、xfs、btrfs、swap）", lastP.Path, lastP.FSType)
+	}
+	if err := requireTools(tools...); err != nil {
+		return nil, fmt.Errorf("扩容分区 %s 需要外部工具: %w", lastP.Path, err)
+	}
+	sectorSize := h.SectorSize
+	if sectorSize == 0 {
+		sectorSize = 512
+	}
+	if out, e := runOutput("blockdev", "--getss", target); e == nil {
+		if n, e2 := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64); e2 == nil && n > 0 {
+			sectorSize = n
+		}
+	}
+	targetSectors := targetSize / sectorSize
+	if targetSectors == 0 {
+		return nil, fmt.Errorf("目标盘容量无效")
+	}
+	const align = 2048 // 1MiB 对齐
+	var tail uint64
+	if label == "gpt" {
+		tail = 33 // 末尾保留 GPT 备份头 + 分区表
+	}
+	if targetSectors <= tail+lastD.start {
+		return nil, nil
+	}
+	newEnd := (targetSectors - tail) / align * align
+	if label == "dos" {
+		// MBR 分区大小字段最大 2^32-1 扇区
+		const maxSectors = uint64(0xFFFFFFFF)
+		if newEnd > lastD.start+maxSectors {
+			newEnd = (lastD.start + maxSectors) / align * align
+			if newEnd > lastD.start+maxSectors {
+				newEnd = lastD.start + maxSectors
+			}
+		}
+	}
+	if newEnd <= lastD.start+lastD.size {
+		return nil, nil
+	}
+	newSize := newEnd - lastD.start
+	var out []string
+	replaced := false
+	for _, raw := range strings.Split(h.PartitionMap, "\n") {
+		if !replaced {
+			if dp, ok := parseDumpPart(strings.TrimRight(raw, "\r")); ok && dp.line == lastD.line {
+				if nr, ok := replaceDumpPartSize(raw, newSize); ok {
+					raw = nr
+					replaced = true
+				}
+			}
+		}
+		out = append(out, raw)
+	}
+	if !replaced {
+		return nil, fmt.Errorf("无法在分区表脚本中定位分区 %s", lastP.Path)
+	}
+	dump := strings.ReplaceAll(strings.Join(out, "\n"), h.SourceDisk, target)
+	return &expandPlan{
+		part:       *lastP,
+		sectorSize: sectorSize,
+		oldSize:    lastD.size,
+		newSize:    newSize,
+		action:     action,
+		newDump:    dump,
+	}, nil
+}
+
+func (p *expandPlan) grow(dev string) error {
+	switch p.action {
+	case "ext":
+		if err := runAllowExit("e2fsck", []int{0, 1}, "-f", "-y", dev); err != nil {
+			return err
+		}
+		_, err := runOutput("resize2fs", dev)
+		return err
+	case "ntfs":
+		_, err := runOutput("ntfsresize", "-f", dev)
+		return err
+	case "xfs":
+		return withTempMount("xfs", dev, func(dir string) error {
+			_, err := runOutput("xfs_growfs", dir)
+			return err
+		})
+	case "btrfs":
+		return withTempMount("btrfs", dev, func(dir string) error {
+			_, err := runOutput("btrfs", "filesystem", "resize", "max", dir)
+			return err
+		})
+	case "swap":
+		args := []string{}
+		if p.part.UUID != "" {
+			args = append(args, "-U", p.part.UUID)
+		}
+		args = append(args, dev)
+		_, err := runOutput("mkswap", args...)
+		return err
+	default:
+		return fmt.Errorf("不支持的文件系统类型: %s", p.action)
+	}
+}
+
+func runAllowExit(name string, okCodes []int, args ...string) error {
+	c := exec.Command(name, args...)
+	b, err := c.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		for _, code := range okCodes {
+			if ee.ExitCode() == code {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(b)))
+}
+
+func withTempMount(fsType, dev string, fn func(dir string) error) error {
+	dir, err := os.MkdirTemp("", "dimg-mnt-")
+	if err != nil {
+		return err
+	}
+	if _, err := runOutput("mount", "-t", fsType, dev, dir); err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	ferr := fn(dir)
+	_, uerr := runOutput("umount", dir)
+	_ = os.Remove(dir)
+	if ferr != nil {
+		return ferr
+	}
+	return uerr
 }
 
 func runInput(name string, args []string, input []byte) ([]byte, error) {
@@ -884,11 +1244,12 @@ func restorePayloadToPartition(r io.Reader, name, target string) error {
 		_ = consumer.Process.Kill()
 		return err
 	}
-	if err := z.Wait(); err != nil {
+	if err := <-copyDone; err != nil {
+		_ = z.Process.Kill()
 		_ = consumer.Process.Kill()
 		return err
 	}
-	if err := <-copyDone; err != nil {
+	if err := z.Wait(); err != nil {
 		_ = consumer.Process.Kill()
 		return err
 	}
@@ -932,11 +1293,20 @@ func main() {
 		}
 		err = backup(os.Args[2], os.Args[3])
 	case "restore":
-		if len(os.Args) != 4 {
+		expand := false
+		var pos []string
+		for _, a := range os.Args[2:] {
+			if a == "--expand" || a == "-e" {
+				expand = true
+			} else {
+				pos = append(pos, a)
+			}
+		}
+		if len(pos) != 2 {
 			usage()
 			os.Exit(2)
 		}
-		err = restore(os.Args[2], os.Args[3])
+		err = restore(pos[0], pos[1], expand)
 	case "verify":
 		if len(os.Args) != 3 {
 			usage()
@@ -961,11 +1331,13 @@ func usage() {
   dimg list
   dimg info <整盘设备>
   dimg backup <源整盘> <输出.dimg>
-  dimg restore <输入.dimg> <目标整盘>
+  dimg restore <输入.dimg> <目标整盘> [--expand]
   dimg verify <输入.dimg>
 
 注意:
   backup/restore 需要 root 权限。restore 会清空并覆盖目标磁盘。
   备份源盘分区必须未挂载。目标镜像应写入外部磁盘或网络挂载目录。
-  当前版本要求目标盘容量不小于源盘，暂不支持缩容恢复。`)
+  目标盘容量不能小于镜像；目标盘更大时加 --expand 可将最后一个分区及其
+  文件系统（ext2/3/4、ntfs、xfs、btrfs、swap）扩展到目标盘剩余空间。
+  暂不支持缩容恢复。`)
 }

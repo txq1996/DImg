@@ -59,6 +59,7 @@ var (
 	rRefresh = rect{mainW - 24 - 94, 104, 94, 40}
 	rPath    = rect{112, 164, mainW - 24 - 94 - 8 - 112, 40}
 	rBrowse  = rect{mainW - 24 - 94, 164, 94, 40}
+	rExpand  = rect{112, 222, mainW - 24 - 112, 26}
 	rRestore = rect{mainW - 24 - 190 - 10 - 190, 396, 190, 44}
 	rBackup  = rect{mainW - 24 - 190, 396, 190, 44}
 )
@@ -434,8 +435,27 @@ func (a *App) renderMain() {
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
+	// 扩容选项（仅恢复时生效）
+	cb := rect{rExpand.x, rExpand.y + (rExpand.h-18)/2, 18, 18}
+	c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colInput, colBorder)
+	if a.expand {
+		c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colAccent, colAccent)
+		for i := 0; i < 4; i++ {
+			c.fill(cb.x+4+i, cb.y+9+i, 2, 2, colWhite)
+		}
+		for i := 0; i < 7; i++ {
+			c.fill(cb.x+8+i, cb.y+12-i, 2, 2, colWhite)
+		}
+	}
+	expCol := colText
+	if a.running {
+		expCol = colMuted
+	}
+	c.text(14, rExpand.x+28, vtop(14, rExpand.y, rExpand.h), expCol,
+		fitText(14, "恢复时扩容最后一个分区到目标盘剩余空间（仅目标盘更大时生效）", rExpand.w-28))
+
 	// 提示
-	c.text(14, 24, 228, colMuted, fitText(14, a.hint, mainW-48))
+	c.text(14, 24, 272, colMuted, fitText(14, a.hint, mainW-48))
 
 	// 下拉列表（绘制在提示之上）
 	if a.ddOpen {

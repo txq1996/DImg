@@ -87,6 +87,7 @@ type App struct {
 	pathE      entry
 	focusField int // 0 无 1 主窗口镜像路径 2 文件选择窗路径 3 文件选择窗文件名
 	hint       string
+	expand     bool // 恢复时是否扩容最后一个分区
 
 	browse *browser
 	modal  *modal
@@ -395,6 +396,12 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 			return
 		}
 		a.ddOpen = true
+		a.dirtyMain = true
+	case rExpand.hit(x, y):
+		if a.running {
+			return
+		}
+		a.expand = !a.expand
 		a.dirtyMain = true
 	case rPath.hit(x, y):
 		a.focusField = 1
@@ -1038,6 +1045,13 @@ func (a *App) onRestore() {
 	}
 	msg := fmt.Sprintf("镜像文件: %s\n镜像源盘: %s (%s，%d 个分区)\n目标磁盘: %s (%s)\n\n警告：恢复将清空目标磁盘上的全部数据，且无法撤销！",
 		filepath.Base(path), h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions), d.Path, fmtSize(d.Size))
+	if a.expand {
+		if d.Size > h.DiskBytes {
+			msg += "\n\n已勾选扩容：恢复完成后将把最后一个分区及其文件系统扩展到目标盘剩余空间。"
+		} else {
+			msg += "\n\n已勾选扩容：但目标盘没有多余空间，将跳过扩容。"
+		}
+	}
 	a.modal = &modal{
 		kind: mConfirm, title: "确认恢复", msg: msg,
 		okText: "确认恢复", cancelText: "取消", danger: true,
@@ -1065,11 +1079,18 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 	var args []string
 	totalStages := 1 + len(d.Children)
 	title := "正在备份 " + d.Path
+	expand := kind == "restore" && a.expand
 	if kind == "backup" {
 		args = []string{"backup", d.Path, path}
 	} else {
 		totalStages = 1 + len(h.Partitions)
+		if expand {
+			totalStages++
+		}
 		args = []string{"restore", path, d.Path}
+		if expand {
+			args = append(args, "--expand")
+		}
 		title = "正在恢复镜像到 " + d.Path
 	}
 	cmd := exec.Command(cli, args...)
@@ -1166,6 +1187,10 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader) {
 				} else {
 					stageName = s
 				}
+				frac = 0
+			} else if strings.HasPrefix(s, "扩容文件系统") {
+				stage++
+				stageName = strings.TrimRight(strings.TrimSpace(s), ".…")
 				frac = 0
 			}
 			overall := (float64(stage) + frac) / float64(totalStages) * 100
