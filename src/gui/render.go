@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	mainW   = 780
-	mainH   = 560
+	mainW   = 650
+	mainH   = 450
 	browseW = 780
 	browseH = 700
 )

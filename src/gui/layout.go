@@ -1,8 +1,8 @@
 package main
 
 const (
-	minWinW = 680
-	minWinH = 460
+	minWinW = 600
+	minWinH = 400
 )
 
 // 动态布局坐标（随主窗口大小变化更新）
