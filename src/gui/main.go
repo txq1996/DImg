@@ -487,7 +487,7 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 				changed := a.selectedDisk != idx
 				a.selectedDisk = idx
 				if changed {
-					a.elasticSel = a.defaultElasticSel()
+					a.elasticSel = 0
 				}
 				a.ddOpen = false
 				a.ddElasticOpen = false
@@ -529,7 +529,7 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 				return
 			}
 			a.advBackup = true
-			a.elasticSel = a.defaultElasticSel()
+			a.elasticSel = 0
 			a.ddElasticOpen = false
 			a.ddOpen = false
 			a.layoutMain()
@@ -841,7 +841,7 @@ func (a *App) loadDisks() error {
 	if a.selectedDisk < 0 || a.selectedDisk >= len(a.disks) {
 		a.elasticSel = 0
 	} else if n := len(a.elasticCandidates()) + 1; a.elasticSel < 0 || a.elasticSel >= n {
-		a.elasticSel = a.defaultElasticSel()
+		a.elasticSel = 0
 	}
 	a.updateHint()
 	return nil
@@ -866,14 +866,6 @@ func (a *App) elasticCandidates() []partitionInfo {
 		return out[i].PartN < out[j].PartN
 	})
 	return out
-}
-
-// defaultElasticSel 返回默认推荐项：容量最大的可扩容分区；没有可选分区时为“不设置”。
-func (a *App) defaultElasticSel() int {
-	if len(a.elasticCandidates()) > 0 {
-		return 1
-	}
-	return 0
 }
 
 func (a *App) selectedElasticPart() (partitionInfo, bool) {
