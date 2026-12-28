@@ -45,17 +45,24 @@ type lsblkResult struct {
 	Blockdevices []diskInfo `json:"blockdevices"`
 }
 
+type imagePartition struct {
+	Path      string `json:"path"`
+	FSType    string `json:"fstype"`
+	PartN     int    `json:"partn"`
+	Elastic   bool   `json:"elastic"`
+	Payload   string `json:"payload"`
+	GrowBytes uint64 `json:"grow_bytes"`
+	Size      uint64 `json:"size"`
+	Start     uint64 `json:"start"`
+}
+
 type imageHeader struct {
-	Format     string `json:"format"`
-	Version    int    `json:"version"`
-	SourceDisk string `json:"source_disk"`
-	DiskBytes  uint64 `json:"disk_bytes"`
-	Partitions []struct {
-		Path    string `json:"path"`
-		FSType  string `json:"fstype"`
-		PartN   int    `json:"partn"`
-		Elastic bool   `json:"elastic"`
-	} `json:"partitions"`
+	Format     string           `json:"format"`
+	Version    int              `json:"version"`
+	SourceDisk string           `json:"source_disk"`
+	DiskBytes  uint64           `json:"disk_bytes"`
+	SectorSize uint64           `json:"sector_size"`
+	Partitions []imagePartition `json:"partitions"`
 }
 
 type fileEntry struct {

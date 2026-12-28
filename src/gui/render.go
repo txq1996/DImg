@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	mainW   = 700
-	mainH   = 460
+	mainW   = 840
+	mainH   = 660
 	browseW = 780
 	browseH = 700
 )
@@ -53,16 +53,25 @@ func (r rect) hit(x, y int) bool {
 	return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
 }
 
-// 主窗口布局
+// 主窗口布局（三个 Tab：备份 / 恢复 / 修改镜像元数据）
 var (
+	rTabBackup  = rect{24, 16, 130, 36}
+	rTabRestore = rect{162, 16, 130, 36}
+	rTabEdit    = rect{300, 16, 156, 36}
+
 	rSelect  = rect{112, 96, mainW - 24 - 94 - 8 - 112, 36}
 	rRefresh = rect{mainW - 24 - 94, 96, 94, 36}
 	rPath    = rect{112, 148, mainW - 24 - 94 - 8 - 112, 36}
 	rBrowse  = rect{mainW - 24 - 94, 148, 94, 36}
 	rElastic = rect{112, 200, mainW - 24 - 112, 36}
-	rExpand  = rect{112, 250, mainW - 24 - 112, 26}
-	rRestore = rect{mainW - 24 - 190 - 10 - 190, 396, 190, 44}
-	rBackup  = rect{mainW - 24 - 190, 396, 190, 44}
+	rExpand  = rect{112, 200, mainW - 24 - 112, 26}
+
+	rEditPath   = rect{112, 92, mainW - 24 - 94 - 8 - 94 - 8 - 112, 36}
+	rEditBrowse = rect{mainW - 24 - 94 - 8 - 94, 92, 94, 36}
+	rEditLoad   = rect{mainW - 24 - 94, 92, 94, 36}
+
+	rRestore = rect{mainW - 24 - 190, mainH - 24 - 44, 190, 44}
+	rBackup  = rect{mainW - 24 - 190, mainH - 24 - 44, 190, 44}
 )
 
 // 文件选择窗口顶部一行布局
@@ -409,12 +418,49 @@ func (a *App) renderMain() {
 		return
 	}
 	c := newCanvas(mainW, mainH, colBg)
-	c.text(22, 24, 16, colText, appTitle)
-	c.text(13, 24, 52, colMuted, "先选择要操作的磁盘，再填写或浏览选择镜像路径")
-	c.fill(0, 82, mainW, 1, colBorder)
+	a.drawTabs(c)
+	switch a.tab {
+	case 0:
+		a.renderBackupTab(c)
+	case 1:
+		a.renderRestoreTab(c)
+	case 2:
+		a.renderEditTab(c)
+	}
+	if a.modal != nil {
+		a.drawModal(c)
+	}
+	a.present(a.winMain, a.pixMain, a.gcMain, c)
+}
 
-	// 第一行：选择磁盘 + 刷新
-	c.text(15, 24, vtop(15, rSelect.y, rSelect.h), colText, "选择磁盘")
+func (a *App) drawTabs(c *canvas) {
+	tabs := []struct {
+		r     rect
+		label string
+		idx   int
+	}{
+		{rTabBackup, "备份", 0},
+		{rTabRestore, "恢复", 1},
+		{rTabEdit, "修改镜像元数据", 2},
+	}
+	for _, t := range tabs {
+		bg := colPanel
+		fg := colMuted
+		border := colBorder
+		if a.tab == t.idx {
+			bg = colPanelHi
+			fg = colText
+			border = colAccent
+		}
+		c.rbox(t.r.x, t.r.y, t.r.w, t.r.h, 8, bg, border)
+		w := tw(15, t.label)
+		c.text(15, t.r.x+(t.r.w-w)/2, vtop(15, t.r.y, t.r.h), fg, t.label)
+	}
+	c.fill(0, 66, mainW, 1, colBorder)
+}
+
+func (a *App) drawDiskSelect(c *canvas, label string) {
+	c.text(15, 24, vtop(15, rSelect.y, rSelect.h), colText, label)
 	selBorder := colBorder
 	if a.ddOpen {
 		selBorder = colAccent
@@ -430,20 +476,54 @@ func (a *App) renderMain() {
 		fitText(15, selText, rSelect.w-36))
 	drawTriangleDown(c, rSelect.x+rSelect.w-16, rSelect.y+rSelect.h/2, colMuted)
 	drawButton(c, rRefresh, "刷新", btnSecondary, a.running)
+}
 
-	// 第二行：镜像路径 + 浏览
-	c.text(15, 24, vtop(15, rPath.y, rPath.h), colText, "镜像路径")
-	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
+func (a *App) drawDiskDropdown(c *canvas) {
+	if !a.ddOpen {
+		return
+	}
+	itemH := 38
+	n := len(a.diskOptions)
+	if n == 0 {
+		n = 1
+	}
+	listR := rect{rSelect.x, rSelect.y + rSelect.h + 2, rSelect.w, n*itemH + 4}
+	if listR.y+listR.h > mainH-76 {
+		listR.h = mainH - 76 - listR.y
+	}
+	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
+	for i := 0; i < len(a.diskOptions); i++ {
+		iy := listR.y + 2 + i*itemH
+		if iy+itemH > listR.y+listR.h {
+			break
+		}
+		if i == a.selectedDisk {
+			c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
+		}
+		c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
+			fitText(14, a.diskOptions[i], listR.w-20))
+	}
+	if len(a.diskOptions) == 0 {
+		iy := listR.y + 2
+		c.text(14, listR.x+10, vtop(14, iy, itemH), colMuted, "（未检测到磁盘）")
+	}
+}
+
+func (a *App) renderBackupTab(c *canvas) {
+	a.drawDiskSelect(c, "源磁盘")
+
+	c.text(15, 24, vtop(15, rPath.y, rPath.h), colText, "输出镜像")
+	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
-	// 第三行：弹性分区（备份时写入镜像，恢复时自动扩容该分区）
+	// 弹性分区
 	c.text(15, 24, vtop(15, rElastic.y, rElastic.h), colText, "弹性分区")
 	eb := colBorder
 	if a.ddElasticOpen {
 		eb = colAccent
 	}
 	c.rbox(rElastic.x, rElastic.y, rElastic.w, rElastic.h, 6, colInput, eb)
-	eText := "请先选择磁盘"
+	eText := "不设置（不启用弹性分区扩容）"
 	eCol := colMuted
 	if opts := a.elasticOptions(); len(opts) > 0 {
 		sel := a.elasticSel
@@ -459,7 +539,47 @@ func (a *App) renderMain() {
 		fitText(15, eText, rElastic.w-36))
 	drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
 
-	// 扩容选项（仅恢复时生效）
+	c.text(14, 24, 264, colMuted, fitText(14, a.hint, mainW-48))
+
+	c.fill(0, 584, mainW, 1, colBorder)
+	drawButton(c, rBackup, "开始备份", btnPrimary, a.running)
+
+	a.drawDiskDropdown(c)
+	a.drawElasticDropdown(c)
+}
+
+func (a *App) drawElasticDropdown(c *canvas) {
+	if !a.ddElasticOpen {
+		return
+	}
+	itemH := 38
+	opts := a.elasticOptions()
+	listR := rect{rElastic.x, rElastic.y + rElastic.h + 2, rElastic.w, len(opts)*itemH + 4}
+	if listR.y+listR.h > mainH-76 {
+		listR.h = mainH - 76 - listR.y
+	}
+	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
+	for i := range opts {
+		iy := listR.y + 2 + i*itemH
+		if iy+itemH > listR.y+listR.h {
+			break
+		}
+		if i == a.elasticSel {
+			c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
+		}
+		c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
+			fitText(14, opts[i], listR.w-20))
+	}
+}
+
+func (a *App) renderRestoreTab(c *canvas) {
+	a.drawDiskSelect(c, "目标磁盘")
+
+	c.text(15, 24, vtop(15, rPath.y, rPath.h), colText, "输入镜像")
+	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
+	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
+
+	// 扩容选项
 	cb := rect{rExpand.x, rExpand.y + (rExpand.h-18)/2, 18, 18}
 	c.rbox(cb.x, cb.y, cb.w, cb.h, 4, colInput, colBorder)
 	if a.expand {
@@ -478,67 +598,12 @@ func (a *App) renderMain() {
 	c.text(14, rExpand.x+28, vtop(14, rExpand.y, rExpand.h), expCol,
 		fitText(14, "恢复时自动扩容到目标盘剩余空间（优先弹性分区，未标记时扩容最后分区）", rExpand.w-28))
 
-	// 提示
-	c.text(14, 24, 286, colMuted, fitText(14, a.hint, mainW-48))
+	c.text(14, 24, 264, colMuted, fitText(14, a.hint, mainW-48))
 
-	// 下拉列表（绘制在提示之上）
-	if a.ddOpen {
-		itemH := 38
-		n := len(a.diskOptions)
-		if n == 0 {
-			n = 1
-		}
-		listR := rect{rSelect.x, rSelect.y + rSelect.h + 2, rSelect.w, n*itemH + 4}
-		if listR.y+listR.h > mainH-46 {
-			listR.h = mainH - 46 - listR.y
-		}
-		c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
-		for i := 0; i < len(a.diskOptions); i++ {
-			iy := listR.y + 2 + i*itemH
-			if iy+itemH > listR.y+listR.h {
-				break
-			}
-			if i == a.selectedDisk {
-				c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
-			}
-			c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
-				fitText(14, a.diskOptions[i], listR.w-20))
-		}
-		if len(a.diskOptions) == 0 {
-			iy := listR.y + 2
-			c.text(14, listR.x+10, vtop(14, iy, itemH), colMuted, "（未检测到磁盘）")
-		}
-	}
-	if a.ddElasticOpen {
-		itemH := 38
-		opts := a.elasticOptions()
-		listR := rect{rElastic.x, rElastic.y + rElastic.h + 2, rElastic.w, len(opts)*itemH + 4}
-		if listR.y+listR.h > mainH-46 {
-			listR.h = mainH - 46 - listR.y
-		}
-		c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
-		for i := range opts {
-			iy := listR.y + 2 + i*itemH
-			if iy+itemH > listR.y+listR.h {
-				break
-			}
-			if i == a.elasticSel {
-				c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
-			}
-			c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
-				fitText(14, opts[i], listR.w-20))
-		}
-	}
+	c.fill(0, 584, mainW, 1, colBorder)
+	drawButton(c, rRestore, "开始恢复", btnDanger, a.running)
 
-	// 底部按钮
-	c.fill(0, 382, mainW, 1, colBorder)
-	drawButton(c, rRestore, "从镜像恢复", btnDanger, a.running)
-	drawButton(c, rBackup, "备份到镜像", btnPrimary, a.running)
-
-	if a.modal != nil {
-		a.drawModal(c)
-	}
-	a.present(a.winMain, a.pixMain, a.gcMain, c)
+	a.drawDiskDropdown(c)
 }
 
 // ---------- 弹窗 ----------

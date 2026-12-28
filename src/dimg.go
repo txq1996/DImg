@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,17 +79,19 @@ func errWithTail(prefix string, err error, tail *logTail) error {
 }
 
 type Partition struct {
-	Path     string `json:"path"`
-	Name     string `json:"name"`
-	Size     uint64 `json:"size"`
-	Start    uint64 `json:"start"`
-	FSType   string `json:"fstype,omitempty"`
-	PartType string `json:"parttype,omitempty"`
-	PartUUID string `json:"partuuid,omitempty"`
-	UUID     string `json:"uuid,omitempty"`
-	Label    string `json:"label,omitempty"`
-	PartN    int    `json:"partn,omitempty"`
-	Elastic  bool   `json:"elastic,omitempty"` // 弹性分区：恢复时自动扩容到目标盘剩余空间
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	Size      uint64 `json:"size"`
+	Start     uint64 `json:"start"`
+	FSType    string `json:"fstype,omitempty"`
+	PartType  string `json:"parttype,omitempty"`
+	PartUUID  string `json:"partuuid,omitempty"`
+	UUID      string `json:"uuid,omitempty"`
+	Label     string `json:"label,omitempty"`
+	PartN     int    `json:"partn,omitempty"`
+	Elastic   bool   `json:"elastic,omitempty"`    // 弹性分区：恢复时自动扩容到目标盘剩余空间
+	Payload   string `json:"payload,omitempty"`    // 备份方式: part(partclone) / raw(dd)
+	GrowBytes uint64 `json:"grow_bytes,omitempty"` // 镜像编辑指定的扩容字节数（相对原始分区大小）
 }
 
 type Header struct {
@@ -101,6 +104,19 @@ type Header struct {
 	Partitions   []Partition `json:"partitions"`
 	Compression  string      `json:"compression"`
 	Note         string      `json:"note"`
+	HeaderSHA256 string      `json:"header_sha256,omitempty"`
+}
+
+func (h *Header) computeHeaderSHA256() string {
+	cp := *h
+	cp.HeaderSHA256 = ""
+	b, _ := json.Marshal(&cp)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (h *Header) signHeader() {
+	h.HeaderSHA256 = h.computeHeaderSHA256()
 }
 
 type PayloadInfo struct {
@@ -267,6 +283,33 @@ func writeJSON(w io.Writer, v any) error {
 		return err
 	}
 	_, err = w.Write(b)
+	return err
+}
+
+// writeHeaderJSON 写入镜像头：JSON 后以空格填充，预留至少 16KiB 以便后续原地编辑 header。
+func writeHeaderJSON(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	capacity := 16 * 1024
+	if len(b) > capacity {
+		capacity = (len(b) + 4095) / 4096 * 4096
+	}
+	if capacity > 16*1024*1024 {
+		return fmt.Errorf("元数据过大")
+	}
+	if err := writeU32(w, uint32(capacity)); err != nil {
+		return err
+	}
+	if _, err := w.Write(b); err != nil {
+		return err
+	}
+	pad := make([]byte, capacity-len(b))
+	for i := range pad {
+		pad[i] = ' '
+	}
+	_, err = w.Write(pad)
 	return err
 }
 
@@ -473,6 +516,20 @@ func backup(disk, image, elastic string) error {
 		h.Partitions[idx].Elastic = true
 		fmt.Printf("弹性分区: %s (%s，恢复时可按目标盘容量自动扩容)\n", h.Partitions[idx].Path, h.Partitions[idx].FSType)
 	}
+	for i := range h.Partitions {
+		p := &h.Partitions[i]
+		pc := partcloneName(p.FSType)
+		if pc != "" {
+			if _, e := exec.LookPath(pc); e == nil {
+				p.Payload = "part"
+			} else {
+				p.Payload = "raw"
+			}
+		} else {
+			p.Payload = "raw"
+		}
+	}
+	h.signHeader()
 	if _, err := os.Stat(image); err == nil {
 		return fmt.Errorf("目标文件已存在: %s", image)
 	}
@@ -498,7 +555,7 @@ func backup(disk, image, elastic string) error {
 	if _, err := io.WriteString(f, magic); err != nil {
 		return err
 	}
-	if err := writeJSON(f, h); err != nil {
+	if err := writeHeaderJSON(f, h); err != nil {
 		return err
 	}
 	infos := make([]PayloadInfo, 0, len(h.Partitions)+1)
@@ -572,16 +629,15 @@ func backup(disk, image, elastic string) error {
 
 	for _, p := range h.Partitions {
 		pc := partcloneName(p.FSType)
-		raw := pc == ""
+		raw := p.Payload != "part"
 		if raw {
-			fmt.Printf("备份 %s (%s, Raw)\n", p.Path, p.FSType)
-		} else {
-			if _, e := exec.LookPath(pc); e != nil {
+			if pc != "" {
 				fmt.Printf("备份 %s (%s, Raw: 缺少 %s)\n", p.Path, p.FSType, pc)
-				raw = true
 			} else {
-				fmt.Printf("备份 %s (%s, Partclone)\n", p.Path, p.FSType)
+				fmt.Printf("备份 %s (%s, Raw)\n", p.Path, p.FSType)
 			}
+		} else {
+			fmt.Printf("备份 %s (%s, Partclone)\n", p.Path, p.FSType)
 		}
 		name := "raw:" + p.Path
 		if !raw {
@@ -642,6 +698,9 @@ func readHeader(f *os.File) (*Header, error) {
 	}
 	if h.Format != "DIMG" || h.Version != 1 {
 		return nil, fmt.Errorf("不支持的镜像格式或版本")
+	}
+	if h.HeaderSHA256 != "" && h.computeHeaderSHA256() != h.HeaderSHA256 {
+		return nil, fmt.Errorf("镜像头校验失败（header_sha256 不匹配，文件可能已损坏或被修改）")
 	}
 	return &h, nil
 }
@@ -746,24 +805,30 @@ func restore(image, target string, expand, noExpand bool) error {
 			wantExpand = true
 		}
 	}
-	var plan *expandPlan
-	if wantExpand {
-		p, err := planExpand(h, target, targetSize, elasticN)
-		if err != nil {
-			return err
+	plan, err := planRestoreLayout(h, target, targetSize, wantExpand, elasticN)
+	if err != nil {
+		return err
+	}
+	if plan != nil {
+		if targetSize < plan.requiredBytes {
+			return fmt.Errorf("目标盘容量不足: 分区调整后至少需要 %d，实际 %d 字节", plan.requiredBytes, targetSize)
 		}
-		if p == nil {
-			fmt.Println("目标盘没有多余空间，跳过扩容。")
-		} else {
-			plan = p
+		if plan.elasticPart != nil {
 			if plan.shiftedCount > 0 {
 				fmt.Printf("扩容计划：分区 %s 从 %s 扩展到 %s（%s，后续 %d 个分区右移 %s）\n",
-					plan.part.Path, humanSize(plan.oldSize*plan.sectorSize), humanSize(plan.newSize*plan.sectorSize),
-					plan.part.FSType, plan.shiftedCount, humanSize(plan.delta*plan.sectorSize))
+					plan.elasticPart.Path, humanSize(plan.elasticOldSize*plan.sectorSize), humanSize(plan.elasticNewSize*plan.sectorSize),
+					plan.elasticPart.FSType, plan.shiftedCount, humanSize(plan.elasticDelta*plan.sectorSize))
 			} else {
 				fmt.Printf("扩容计划：分区 %s 从 %s 扩展到 %s（%s）\n",
-					plan.part.Path, humanSize(plan.oldSize*plan.sectorSize), humanSize(plan.newSize*plan.sectorSize), plan.part.FSType)
+					plan.elasticPart.Path, humanSize(plan.elasticOldSize*plan.sectorSize), humanSize(plan.elasticNewSize*plan.sectorSize), plan.elasticPart.FSType)
 			}
+		}
+		for _, g := range plan.grows {
+			if plan.elasticPart != nil && g.part.PartN == plan.elasticPart.PartN {
+				continue
+			}
+			fmt.Printf("扩容计划：分区 %s 从 %s 扩展到 %s（%s）\n",
+				g.part.Path, humanSize(g.oldSize*plan.sectorSize), humanSize(g.newSize*plan.sectorSize), g.part.FSType)
 		}
 	}
 	fmt.Printf("警告：即将覆盖目标磁盘 %s，容量 %d 字节\n", target, targetSize)
@@ -814,11 +879,13 @@ func restore(image, target string, expand, noExpand bool) error {
 		if err := waitDevice(tp, 10*time.Second); err != nil {
 			return err
 		}
-		if plan != nil && p.PartN == plan.part.PartN {
-			szOut, e := runOutput("blockdev", "--getsize64", tp)
-			if e == nil {
-				if sz, e2 := strconv.ParseUint(strings.TrimSpace(string(szOut)), 10, 64); e2 == nil && sz < plan.newSize*plan.sectorSize {
-					return fmt.Errorf("分区表已更新但目标分区大小未生效（%s 当前 %d 字节）", tp, sz)
+		if plan != nil {
+			if fsSize, ok := plan.finalSizes[p.PartN]; ok {
+				szOut, e := runOutput("blockdev", "--getsize64", tp)
+				if e == nil {
+					if sz, e2 := strconv.ParseUint(strings.TrimSpace(string(szOut)), 10, 64); e2 == nil && sz < fsSize*plan.sectorSize {
+						return fmt.Errorf("分区表已更新但目标分区大小未生效（%s 当前 %d 字节）", tp, sz)
+					}
 				}
 			}
 		}
@@ -846,15 +913,17 @@ func restore(image, target string, expand, noExpand bool) error {
 		fmt.Fprintf(os.Stderr, "提示: 重新读取分区表未成功: %v\n", err)
 	}
 	_ = exec.Command("sync").Run()
-	if plan != nil {
-		tp := partitionNode(target, plan.part.PartN)
-		fmt.Printf("扩容文件系统 %s (%s)...\n", tp, plan.part.FSType)
-		if err := plan.grow(tp); err != nil {
-			return fmt.Errorf("分区数据已恢复，但扩容失败: %w（可手动扩容该分区文件系统）", err)
+	if plan != nil && len(plan.grows) > 0 {
+		for _, task := range plan.grows {
+			tp := partitionNode(target, task.part.PartN)
+			fmt.Printf("扩容文件系统 %s (%s)...\n", tp, task.part.FSType)
+			if err := growFilesystem(task.action, task.part.UUID, tp); err != nil {
+				return fmt.Errorf("分区数据已恢复，但扩容 %s 失败: %w（可手动扩容该分区文件系统）", tp, err)
+			}
+			fmt.Printf("扩容完成：%s 已扩展到 %s\n", tp, humanSize(task.newSize*plan.sectorSize))
 		}
 		_ = exec.Command("partprobe", target).Run()
 		_ = exec.Command("sync").Run()
-		fmt.Printf("扩容完成：%s 已扩展到 %s\n", tp, humanSize(plan.newSize*plan.sectorSize))
 	}
 	fmt.Println("恢复完成。请检查启动模式、EFI 启动项及目标机器硬件兼容性。")
 	return nil
@@ -889,18 +958,6 @@ func humanSize(n uint64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.2f %s", float64(n)/float64(div), []string{"KiB", "MiB", "GiB", "TiB", "PiB"}[exp])
-}
-
-// expandPlan 描述对目标盘指定分区（或最后一个分区）的扩容方案。
-type expandPlan struct {
-	part         Partition
-	sectorSize   uint64
-	oldSize      uint64 // 旧分区大小（扇区）
-	newSize      uint64 // 新分区大小（扇区）
-	delta        uint64 // 从盘尾挪给弹性分区的空间（扇区），后续分区整体右移该值
-	shiftedCount int    // 被右移的分区数量
-	action       string // 文件系统扩容方式: ext / ntfs / xfs / btrfs / swap
-	newDump      string // 已替换目标盘路径并调整过分区表的 sfdisk 脚本
 }
 
 type dumpPart struct {
@@ -985,7 +1042,7 @@ func parsePartitionMap(h *Header) (string, []dumpPart, map[string]dumpPart, erro
 		return "", nil, nil, fmt.Errorf("不支持的分区表类型: %q（仅支持 GPT / MBR）", label)
 	}
 	if !unitOK {
-		return "", nil, nil, fmt.Errorf("分区表单位不是 sectors，无法自动扩容")
+		return "", nil, nil, fmt.Errorf("分区表单位不是 sectors")
 	}
 	byNode := make(map[string]dumpPart, len(parts))
 	for _, dp := range parts {
@@ -1034,7 +1091,7 @@ func expandFSTools(fs string) (string, []string, bool) {
 	}
 }
 
-// validateElasticPartition 校验备份时指定的弹性分区：必须是主分区且文件系统支持扩容。
+// validateElasticPartition 校验弹性分区：必须是主分区且文件系统支持扩容。
 func validateElasticPartition(h *Header, p *Partition) error {
 	if _, _, ok := expandFSTools(p.FSType); !ok {
 		return fmt.Errorf("分区 %s 的文件系统 %s 不支持扩容，不能设为弹性分区（支持 ext2/3/4、ntfs、xfs、btrfs、swap）", p.Path, p.FSType)
@@ -1054,152 +1111,271 @@ func validateElasticPartition(h *Header, p *Partition) error {
 	return nil
 }
 
-// planExpand 计算扩容方案。partSel > 0 时扩容指定分区，否则扩容磁盘上最后一个分区。
-// 扩容空间来自目标盘末尾；指定分区之后的其它分区整体右移 delta，保持各自大小不变。
-// 返回 nil, nil 表示目标盘没有多余的可用空间（无需扩容）。
-func planExpand(h *Header, target string, targetSize uint64, partSel int) (*expandPlan, error) {
+// layoutGeom 为应用 header 中 grow_bytes 之后的分区布局（单位为扇区）。
+type layoutGeom struct {
+	part        *Partition
+	origStart   uint64
+	origSize    uint64
+	start       uint64
+	size        uint64
+	growBytes   uint64
+	growSectors uint64
+}
+
+// computeEditedLayout 基于镜像头中不可变的原始分区表与各分区 GrowBytes 计算当前布局。
+// 规则：某分区扩容 Δ 后，其后所有分区整体右移 Δ（分区大小不变），间隙保持不变。
+func computeEditedLayout(h *Header, sectorSize uint64) (string, []layoutGeom, error) {
 	if len(h.Partitions) == 0 {
-		return nil, fmt.Errorf("镜像没有分区信息，无法扩容")
+		return "", nil, fmt.Errorf("镜像没有分区信息")
 	}
 	label, parts, byNode, err := parsePartitionMap(h)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	for _, dp := range parts {
 		if isExtendedType(dp.ptype) {
-			return nil, fmt.Errorf("不支持扩容包含扩展分区的 MBR 磁盘")
+			return "", nil, fmt.Errorf("不支持调整包含扩展分区的 MBR 磁盘")
 		}
 	}
 	if len(parts) != len(h.Partitions) {
-		return nil, fmt.Errorf("分区表信息与镜像头不一致（分区表 %d 个，镜像头 %d 个）", len(parts), len(h.Partitions))
+		return "", nil, fmt.Errorf("分区表信息与镜像头不一致（分区表 %d 个，镜像头 %d 个）", len(parts), len(h.Partitions))
 	}
-	type geom struct {
-		part *Partition
-		dp   dumpPart
-	}
-	geoms := make([]geom, 0, len(h.Partitions))
+	geoms := make([]layoutGeom, 0, len(h.Partitions))
 	for i := range h.Partitions {
 		p := &h.Partitions[i]
 		if p.PartN <= 0 {
-			return nil, fmt.Errorf("分区 %s 缺少分区编号，无法扩容", p.Path)
+			return "", nil, fmt.Errorf("分区 %s 缺少分区编号", p.Path)
 		}
 		dp, ok := byNode[partitionNode(h.SourceDisk, p.PartN)]
 		if !ok {
-			return nil, fmt.Errorf("分区表中找不到分区 %s，无法扩容", p.Path)
+			return "", nil, fmt.Errorf("分区表中找不到分区 %s", p.Path)
 		}
-		geoms = append(geoms, geom{part: p, dp: dp})
+		if p.GrowBytes%sectorSize != 0 {
+			return "", nil, fmt.Errorf("分区 %s 的扩容大小必须是扇区大小 %d 的整数倍", p.Path, sectorSize)
+		}
+		geoms = append(geoms, layoutGeom{
+			part: p, origStart: dp.start, origSize: dp.size,
+			growBytes: p.GrowBytes, growSectors: p.GrowBytes / sectorSize,
+		})
 	}
-	var sel *geom
-	if partSel > 0 {
-		for i := range geoms {
-			if geoms[i].part.PartN == partSel {
-				sel = &geoms[i]
-				break
+	sort.Slice(geoms, func(i, j int) bool { return geoms[i].origStart < geoms[j].origStart })
+	var shift uint64
+	for i := range geoms {
+		g := &geoms[i]
+		g.start = g.origStart + shift
+		g.size = g.origSize + g.growSectors
+		if label == "dos" {
+			const maxSector = uint64(0xFFFFFFFF)
+			if g.start > maxSector || g.size > maxSector || g.start+g.size > maxSector {
+				return "", nil, fmt.Errorf("MBR 分区表无法容纳扩容后的分区 %s（超过 2TiB 上限）", g.part.Path)
 			}
 		}
-		if sel == nil {
-			return nil, fmt.Errorf("镜像中找不到指定扩容分区（分区号 %d）", partSel)
-		}
-		if label == "dos" && (sel.part.PartN < 1 || sel.part.PartN > 4) {
-			return nil, fmt.Errorf("只能扩容主分区（MBR 逻辑分区不支持）: %s", sel.part.Path)
-		}
-	} else {
-		for i := range geoms {
-			if sel == nil || geoms[i].dp.start > sel.dp.start {
-				sel = &geoms[i]
-			}
+		shift += g.growSectors
+	}
+	return label, geoms, nil
+}
+
+type growTask struct {
+	part    Partition
+	oldSize uint64 // 原始大小（扇区）
+	newSize uint64 // 扩容后大小（扇区）
+	action  string
+}
+
+// restorePlan 描述恢复时最终使用的分区布局，以及恢复完成后需要扩容的文件系统。
+type restorePlan struct {
+	sectorSize     uint64
+	newDump        string
+	grows          []growTask
+	finalSizes     map[int]uint64
+	requiredBytes  uint64
+	elasticPart    *Partition
+	elasticOldSize uint64
+	elasticNewSize uint64
+	elasticDelta   uint64
+	shiftedCount   int
+}
+
+// planRestoreLayout 结合镜像头中的 grow_bytes 与弹性分区/--expand，计算最终分区表与待扩容分区。
+// 无任何扩容需求时返回 nil。
+func planRestoreLayout(h *Header, target string, targetSize uint64, wantElastic bool, partSel int) (*restorePlan, error) {
+	hasGrow := false
+	for i := range h.Partitions {
+		if h.Partitions[i].GrowBytes > 0 {
+			hasGrow = true
+			break
 		}
 	}
-	action, tools, ok := expandFSTools(sel.part.FSType)
-	if !ok {
-		return nil, fmt.Errorf("分区 %s 的文件系统 %s 不支持自动扩容（支持 ext2/3/4、ntfs、xfs、btrfs、swap）", sel.part.Path, sel.part.FSType)
-	}
-	if err := requireTools(tools...); err != nil {
-		return nil, fmt.Errorf("扩容分区 %s 需要外部工具: %w", sel.part.Path, err)
-	}
-	var lastEnd uint64
-	shifted := 0
-	for _, g := range geoms {
-		if end := g.dp.start + g.dp.size; end > lastEnd {
-			lastEnd = end
-		}
-		if g.dp.start > sel.dp.start {
-			shifted++
-		}
+	if !hasGrow && !wantElastic {
+		return nil, nil
 	}
 	sectorSize := h.SectorSize
 	if sectorSize == 0 {
 		sectorSize = 512
 	}
-	if out, e := runOutput("blockdev", "--getss", target); e == nil {
-		if n, e2 := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64); e2 == nil && n > 0 {
-			sectorSize = n
+	label, geoms, err := computeEditedLayout(h, sectorSize)
+	if err != nil {
+		return nil, err
+	}
+	actions := make(map[int]string)
+	checkedTools := make(map[string]bool)
+	ensureTools := func(p *Partition) (string, error) {
+		action, tools, ok := expandFSTools(p.FSType)
+		if !ok {
+			return "", fmt.Errorf("分区 %s 的文件系统 %s 不支持自动扩容（支持 ext2/3/4、ntfs、xfs、btrfs、swap）", p.Path, p.FSType)
 		}
-	}
-	targetSectors := targetSize / sectorSize
-	if targetSectors == 0 {
-		return nil, fmt.Errorf("目标盘容量无效")
-	}
-	const align = 2048 // 1MiB 对齐
-	var tail uint64
-	if label == "gpt" {
-		tail = 33 // 末尾保留 GPT 备份头 + 分区表
-	}
-	usableEnd := uint64(0)
-	if targetSectors > tail {
-		usableEnd = targetSectors - tail
-	}
-	if usableEnd <= lastEnd {
-		return nil, nil
-	}
-	delta := (usableEnd - lastEnd) / align * align
-	if label == "dos" {
-		// MBR 分区起止字段均为 32 位扇区，保证右移后的最后一个分区不越界
-		const maxSector = uint64(0xFFFFFFFF)
-		if lastEnd+delta > maxSector {
-			if lastEnd >= maxSector {
-				return nil, nil
+		if !checkedTools[p.FSType] {
+			if err := requireTools(tools...); err != nil {
+				return "", fmt.Errorf("扩容分区 %s 需要外部工具: %w", p.Path, err)
 			}
-			delta = (maxSector - lastEnd) / align * align
+			checkedTools[p.FSType] = true
+		}
+		return action, nil
+	}
+	for i := range geoms {
+		if geoms[i].growSectors > 0 {
+			act, err := ensureTools(geoms[i].part)
+			if err != nil {
+				return nil, err
+			}
+			actions[geoms[i].part.PartN] = act
 		}
 	}
-	if delta == 0 {
-		return nil, nil
+	var elasticPart *Partition
+	var elasticOldSize, elasticNewSize, elasticDelta uint64
+	shiftedCount := 0
+	if wantElastic {
+		var sel *layoutGeom
+		if partSel > 0 {
+			for i := range geoms {
+				if geoms[i].part.PartN == partSel {
+					sel = &geoms[i]
+					break
+				}
+			}
+			if sel == nil {
+				return nil, fmt.Errorf("镜像中找不到指定扩容分区（分区号 %d）", partSel)
+			}
+			if label == "dos" && (sel.part.PartN < 1 || sel.part.PartN > 4) {
+				return nil, fmt.Errorf("只能扩容主分区（MBR 逻辑分区不支持）: %s", sel.part.Path)
+			}
+		} else {
+			for i := range geoms {
+				if sel == nil || geoms[i].start > sel.start {
+					sel = &geoms[i]
+				}
+			}
+		}
+		selAction, err := ensureTools(sel.part)
+		if err != nil {
+			return nil, err
+		}
+		actions[sel.part.PartN] = selAction
+		var lastEnd uint64
+		for _, g := range geoms {
+			if e := g.start + g.size; e > lastEnd {
+				lastEnd = e
+			}
+		}
+		targetSectors := targetSize / sectorSize
+		var tail uint64
+		if label == "gpt" {
+			tail = 33
+		}
+		var usableEnd uint64
+		if targetSectors > tail {
+			usableEnd = targetSectors - tail
+		}
+		delta := uint64(0)
+		if usableEnd > lastEnd {
+			delta = (usableEnd - lastEnd) / 2048 * 2048
+			if label == "dos" {
+				const maxSector = uint64(0xFFFFFFFF)
+				if lastEnd >= maxSector {
+					delta = 0
+				} else if lastEnd+delta > maxSector {
+					delta = (maxSector - lastEnd) / 2048 * 2048
+				}
+			}
+		}
+		if delta > 0 {
+			elasticPart = sel.part
+			elasticOldSize = sel.size
+			elasticDelta = delta
+			sel.size += delta
+			for i := range geoms {
+				if geoms[i].part.PartN != sel.part.PartN && geoms[i].start > sel.start {
+					geoms[i].start += delta
+					shiftedCount++
+				}
+			}
+			elasticNewSize = sel.size
+		} else {
+			fmt.Println("目标盘没有多余空间，跳过弹性分区扩容。")
+		}
 	}
-	newSize := sel.dp.size + delta
+	finalSizes := make(map[int]uint64, len(geoms))
+	byNode := make(map[string]*layoutGeom, len(geoms))
+	var lastEnd uint64
+	for i := range geoms {
+		g := &geoms[i]
+		finalSizes[g.part.PartN] = g.size
+		byNode[partitionNode(h.SourceDisk, g.part.PartN)] = g
+		if e := g.start + g.size; e > lastEnd {
+			lastEnd = e
+		}
+	}
 	var out []string
 	for _, raw := range strings.Split(h.PartitionMap, "\n") {
 		line := strings.TrimRight(raw, "\r")
 		if dp, ok := parseDumpPart(line); ok {
 			idx := strings.Index(line, ":")
 			node := strings.TrimSpace(line[:idx])
-			if node == partitionNode(h.SourceDisk, sel.part.PartN) {
-				if nr, ok := replaceDumpField(raw, "size", newSize); ok {
+			if g, ok := byNode[node]; ok {
+				if nr, ok := replaceDumpField(raw, "start", g.start); ok {
 					raw = nr
 				}
-			} else if dp.start > sel.dp.start {
-				if nr, ok := replaceDumpField(raw, "start", dp.start+delta); ok {
+				if nr, ok := replaceDumpField(raw, "size", g.size); ok {
 					raw = nr
 				}
 			}
+			_ = dp
 		}
 		out = append(out, raw)
 	}
-	dump := strings.ReplaceAll(strings.Join(out, "\n"), h.SourceDisk, target)
-	return &expandPlan{
-		part:         *sel.part,
-		sectorSize:   sectorSize,
-		oldSize:      sel.dp.size,
-		newSize:      newSize,
-		delta:        delta,
-		shiftedCount: shifted,
-		action:       action,
-		newDump:      dump,
+	newDump := strings.ReplaceAll(strings.Join(out, "\n"), h.SourceDisk, target)
+	var tail uint64
+	if label == "gpt" {
+		tail = 33
+	}
+	requiredBytes := (lastEnd + tail) * sectorSize
+	if requiredBytes < h.DiskBytes {
+		requiredBytes = h.DiskBytes
+	}
+	var grows []growTask
+	for i := range geoms {
+		g := &geoms[i]
+		if g.size > g.origSize {
+			act := actions[g.part.PartN]
+			if act == "" {
+				act, err = ensureTools(g.part)
+				if err != nil {
+					return nil, err
+				}
+			}
+			grows = append(grows, growTask{part: *g.part, oldSize: g.origSize, newSize: g.size, action: act})
+		}
+	}
+	return &restorePlan{
+		sectorSize: sectorSize, newDump: newDump, grows: grows, finalSizes: finalSizes,
+		requiredBytes: requiredBytes, elasticPart: elasticPart,
+		elasticOldSize: elasticOldSize, elasticNewSize: elasticNewSize,
+		elasticDelta: elasticDelta, shiftedCount: shiftedCount,
 	}, nil
 }
 
-func (p *expandPlan) grow(dev string) error {
-	switch p.action {
+func growFilesystem(action, uuid, dev string) error {
+	switch action {
 	case "ext":
 		if err := runAllowExit("e2fsck", []int{0, 1}, "-f", "-y", dev); err != nil {
 			return err
@@ -1221,15 +1397,201 @@ func (p *expandPlan) grow(dev string) error {
 		})
 	case "swap":
 		args := []string{}
-		if p.part.UUID != "" {
-			args = append(args, "-U", p.part.UUID)
+		if uuid != "" {
+			args = append(args, "-U", uuid)
 		}
 		args = append(args, dev)
 		_, err := runOutput("mkswap", args...)
 		return err
 	default:
-		return fmt.Errorf("不支持的文件系统类型: %s", p.action)
+		return fmt.Errorf("不支持的文件系统类型: %s", action)
 	}
+}
+
+func findPartition(h *Header, sel string) (*Partition, error) {
+	sel = strings.TrimSpace(sel)
+	if sel == "" {
+		return nil, fmt.Errorf("未指定分区")
+	}
+	num, nerr := strconv.Atoi(sel)
+	for i := range h.Partitions {
+		p := &h.Partitions[i]
+		if (nerr == nil && p.PartN == num) || p.Path == sel {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("找不到分区: %s", sel)
+}
+
+// parseByteSize 解析字节大小，如 "+20G"、"512M"、"1024"。
+func parseByteSize(s string) (uint64, error) {
+	t := strings.ToUpper(strings.TrimSpace(s))
+	t = strings.TrimPrefix(t, "+")
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return 0, fmt.Errorf("大小为空")
+	}
+	i := 0
+	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("无效的大小: %s", s)
+	}
+	num, err := strconv.ParseUint(t[:i], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("无效的大小: %s", s)
+	}
+	suffix := strings.TrimSpace(t[i:])
+	var mult uint64
+	switch suffix {
+	case "", "B":
+		mult = 1
+	case "K", "KB", "KIB":
+		mult = 1 << 10
+	case "M", "MB", "MIB":
+		mult = 1 << 20
+	case "G", "GB", "GIB":
+		mult = 1 << 30
+	case "T", "TB", "TIB":
+		mult = 1 << 40
+	default:
+		return 0, fmt.Errorf("无效的大小单位: %s", s)
+	}
+	if num > (^uint64(0))/mult {
+		return 0, fmt.Errorf("大小超出范围: %s", s)
+	}
+	return num * mult, nil
+}
+
+// editImage 原地修改镜像头（弹性分区、分区扩容字节数），不触碰任何 payload 数据。
+func editImage(image string, elasticChanged bool, elasticArg string, growSpecs []string) error {
+	f, err := os.OpenFile(image, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	m := make([]byte, len(magic))
+	if _, err := io.ReadFull(f, m); err != nil || string(m) != magic {
+		return fmt.Errorf("不是有效的 DIMG 镜像")
+	}
+	var hdrLen uint32
+	if err := readU32(f, &hdrLen); err != nil {
+		return err
+	}
+	if hdrLen == 0 || hdrLen > 16*1024*1024 {
+		return fmt.Errorf("无效镜像头长度: %d", hdrLen)
+	}
+	raw := make([]byte, hdrLen)
+	if _, err := io.ReadFull(f, raw); err != nil {
+		return fmt.Errorf("镜像头损坏")
+	}
+	var h Header
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return fmt.Errorf("镜像头解析失败: %v", err)
+	}
+	if h.Format != "DIMG" || h.Version != 1 {
+		return fmt.Errorf("不支持的镜像格式或版本")
+	}
+	if h.HeaderSHA256 != "" && h.computeHeaderSHA256() != h.HeaderSHA256 {
+		return fmt.Errorf("镜像头校验失败，拒绝修改")
+	}
+	oldCap := int(hdrLen)
+
+	if elasticChanged {
+		if strings.EqualFold(strings.TrimSpace(elasticArg), "none") {
+			for i := range h.Partitions {
+				h.Partitions[i].Elastic = false
+			}
+		} else {
+			p, err := findPartition(&h, elasticArg)
+			if err != nil {
+				return err
+			}
+			if err := validateElasticPartition(&h, p); err != nil {
+				return err
+			}
+			for i := range h.Partitions {
+				h.Partitions[i].Elastic = h.Partitions[i].PartN == p.PartN
+			}
+		}
+	}
+	for _, spec := range growSpecs {
+		selPart, amtStr, ok := strings.Cut(spec, "=")
+		if !ok {
+			return fmt.Errorf("无效的扩容参数: %s（应为 <分区号>=+<大小>，如 2=+20G）", spec)
+		}
+		p, err := findPartition(&h, selPart)
+		if err != nil {
+			return err
+		}
+		if p.Payload != "part" {
+			if p.Payload == "raw" {
+				return fmt.Errorf("分区 %s 是 dd/raw 方式备份的，不支持调整大小", p.Path)
+			}
+			return fmt.Errorf("镜像未记录分区 %s 的备份方式，请重新备份后再编辑", p.Path)
+		}
+		if _, _, ok := expandFSTools(p.FSType); !ok {
+			return fmt.Errorf("分区 %s 的文件系统 %s 不支持自动扩容（支持 ext2/3/4、ntfs、xfs、btrfs、swap）", p.Path, p.FSType)
+		}
+		amt, err := parseByteSize(amtStr)
+		if err != nil {
+			return err
+		}
+		if amt == 0 {
+			p.GrowBytes = 0
+			continue
+		}
+		if amt%(1024*1024) != 0 {
+			return fmt.Errorf("分区 %s 的扩容大小必须为 1MiB 的整数倍: %s", p.Path, amtStr)
+		}
+		if h.SectorSize > 0 && amt%h.SectorSize != 0 {
+			return fmt.Errorf("分区 %s 的扩容大小必须是扇区大小 %d 的整数倍: %s", p.Path, h.SectorSize, amtStr)
+		}
+		p.GrowBytes = amt
+	}
+	sectorSize := h.SectorSize
+	if sectorSize == 0 {
+		sectorSize = 512
+	}
+	if _, geoms, err := computeEditedLayout(&h, sectorSize); err != nil {
+		return err
+	} else {
+		_ = geoms
+	}
+	h.signHeader()
+	b, err := json.Marshal(&h)
+	if err != nil {
+		return err
+	}
+	if len(b) > oldCap {
+		return fmt.Errorf("镜像头超出预留空间（需要 %d 字节，预留 %d 字节），无法原地修改", len(b), oldCap)
+	}
+	buf := make([]byte, 4+oldCap)
+	buf[0] = byte(oldCap)
+	buf[1] = byte(oldCap >> 8)
+	buf[2] = byte(oldCap >> 16)
+	buf[3] = byte(oldCap >> 24)
+	copy(buf[4:], b)
+	for i := 4 + len(b); i < len(buf); i++ {
+		buf[i] = ' '
+	}
+	if _, err := f.WriteAt(buf, int64(len(magic))); err != nil {
+		return fmt.Errorf("写入镜像头失败: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	fmt.Printf("镜像头已更新: %s\n", image)
+	for _, p := range h.Partitions {
+		if p.GrowBytes > 0 {
+			fmt.Printf("  分区 %s: 扩容 +%s（原始数据保持不变）\n", p.Path, humanSize(p.GrowBytes))
+		}
+		if p.Elastic {
+			fmt.Printf("  弹性分区: %s\n", p.Path)
+		}
+	}
+	return nil
 }
 
 func runAllowExit(name string, okCodes []int, args ...string) error {
@@ -1448,6 +1810,49 @@ func main() {
 			os.Exit(2)
 		}
 		err = restore(pos[0], pos[1], expand, noExpand)
+	case "edit":
+		args := os.Args[2:]
+		elasticChanged := false
+		elasticArg := ""
+		var growSpecs []string
+		var pos []string
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a == "--elastic":
+				if i+1 >= len(args) {
+					usage()
+					os.Exit(2)
+				}
+				elasticChanged = true
+				elasticArg = args[i+1]
+				i++
+			case strings.HasPrefix(a, "--elastic="):
+				elasticChanged = true
+				elasticArg = strings.TrimPrefix(a, "--elastic=")
+			case a == "--grow" || a == "-grow":
+				if i+1 >= len(args) {
+					usage()
+					os.Exit(2)
+				}
+				for _, g := range strings.Split(args[i+1], ",") {
+					g = strings.TrimSpace(g)
+					if g != "" {
+						growSpecs = append(growSpecs, g)
+					}
+				}
+				i++
+			case strings.HasPrefix(a, "--grow="):
+				growSpecs = append(growSpecs, strings.TrimPrefix(a, "--grow="))
+			default:
+				pos = append(pos, a)
+			}
+		}
+		if len(pos) != 1 || (!elasticChanged && len(growSpecs) == 0) {
+			usage()
+			os.Exit(2)
+		}
+		err = editImage(pos[0], elasticChanged, elasticArg, growSpecs)
 	case "verify":
 		if len(os.Args) != 3 {
 			usage()
@@ -1473,6 +1878,7 @@ func usage() {
   dimg info <整盘设备>
   dimg backup <源整盘> <输出.dimg> [--elastic <分区号|分区路径>]
   dimg restore <输入.dimg> <目标整盘> [--expand] [--no-expand]
+  dimg edit <镜像.dimg> [--elastic <分区号|分区路径|none>] [--grow <分区号>=+<大小> ...]
   dimg verify <输入.dimg>
 
 注意:
@@ -1482,5 +1888,8 @@ func usage() {
   --elastic 指定弹性分区（任意主分区，文件系统需为 ext2/3/4、ntfs、xfs、
   btrfs、swap），恢复时会自动把该分区扩容到目标盘剩余空间（其它分区右移）。
   --expand 用于未标记弹性分区的镜像：扩容最后一个分区；--no-expand 禁用扩容。
-  暂不支持缩容恢复；包含扩展分区的 MBR 磁盘不支持扩容。`)
+  edit 只修改镜像头（预留 16KiB，可重复编辑），不改动原始分区数据；--grow 支持
+  同时指定多个分区（可重复或逗号分隔），如 --grow 2=+20G --grow 3=+5G，
+  +0 表示取消该分区扩容；仅支持 partclone 备份且可扩容的主分区（仅扩大）。
+  暂不支持缩容恢复；包含扩展分区的 MBR 磁盘不支持扩容/调整。`)
 }

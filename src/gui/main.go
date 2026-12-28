@@ -89,7 +89,18 @@ type App struct {
 	pathE      entry
 	focusField int // 0 无 1 主窗口镜像路径 2 文件选择窗路径 3 文件选择窗文件名
 	hint       string
-	expand     bool // 恢复时是否扩容最后一个分区
+	expand     bool // 恢复时是否自动扩容
+	tab        int  // 0 备份 1 恢复 2 修改镜像元数据
+
+	editHeader          *imageHeader
+	editPath            string
+	editEntries         []entry
+	editGrowEligible    []bool
+	editElasticEligible []bool
+	editElasticIdx      int
+	editFocusIdx        int
+	editScroll          int
+	editErr             string
 
 	browse *browser
 	modal  *modal
@@ -140,13 +151,15 @@ func main() {
 	}
 	setup := xproto.Setup(conn)
 	a := &App{
-		conn:         conn,
-		scr:          setup.DefaultScreen(conn),
-		selectedDisk: -1,
-		expand:       true,
-		ui:           make(chan func(), 512),
-		evCh:         make(chan evMsg, 128),
-		clipProp:     intern(conn, "_DIMG_PASTE"),
+		conn:           conn,
+		scr:            setup.DefaultScreen(conn),
+		selectedDisk:   -1,
+		expand:         true,
+		editElasticIdx: -1,
+		editFocusIdx:   -1,
+		ui:             make(chan func(), 512),
+		evCh:           make(chan evMsg, 128),
+		clipProp:       intern(conn, "_DIMG_PASTE"),
 	}
 	a.atoms.wmProtocols = intern(conn, "WM_PROTOCOLS")
 	a.atoms.wmDelete = intern(conn, "WM_DELETE_WINDOW")
@@ -363,6 +376,19 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		}
 		return
 	}
+	if btn == 1 {
+		switch {
+		case rTabBackup.hit(x, y):
+			a.switchTab(0)
+			return
+		case rTabRestore.hit(x, y):
+			a.switchTab(1)
+			return
+		case rTabEdit.hit(x, y):
+			a.switchTab(2)
+			return
+		}
+	}
 	if a.ddElasticOpen {
 		itemH := 38
 		listY := rElastic.y + rElastic.h + 2
@@ -410,63 +436,106 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		a.dirtyMain = true
 		return
 	}
+	if btn == 4 || btn == 5 {
+		if a.tab == 2 {
+			a.editTabClick(x, y, btn)
+		}
+		return
+	}
 	if btn != 1 {
 		return
 	}
-	switch {
-	case rRefresh.hit(x, y):
-		if a.running {
-			return
-		}
-		a.onRefresh()
-	case rSelect.hit(x, y):
-		if a.running {
-			return
-		}
-		a.ddOpen = true
-		a.ddElasticOpen = false
-		a.dirtyMain = true
-	case rElastic.hit(x, y):
-		if a.running {
-			return
-		}
-		if _, ok := a.currentDisk(); !ok {
-			a.showInfo("提示", "请先在下拉框中选择磁盘")
-			return
-		}
-		a.ddElasticOpen = !a.ddElasticOpen
-		a.ddOpen = false
-		a.dirtyMain = true
-	case rExpand.hit(x, y):
-		if a.running {
-			return
-		}
-		a.expand = !a.expand
-		a.dirtyMain = true
-	case rPath.hit(x, y):
-		a.focusField = 1
-		a.pathE.caretFromX(15, rPath.x+10, x)
-		a.dirtyMain = true
-	case rBrowse.hit(x, y):
-		if a.running {
-			return
-		}
-		a.openBrowse()
-	case rRestore.hit(x, y):
-		if a.running {
-			return
-		}
-		a.onRestore()
-	case rBackup.hit(x, y):
-		if a.running {
-			return
-		}
-		a.onBackup()
-	default:
-		if a.focusField == 1 {
-			a.focusField = 0
+	switch a.tab {
+	case 0:
+		switch {
+		case rRefresh.hit(x, y):
+			if a.running {
+				return
+			}
+			a.onRefresh()
+		case rSelect.hit(x, y):
+			if a.running {
+				return
+			}
+			a.ddOpen = true
+			a.ddElasticOpen = false
 			a.dirtyMain = true
+		case rElastic.hit(x, y):
+			if a.running {
+				return
+			}
+			if _, ok := a.currentDisk(); !ok {
+				a.showInfo("提示", "请先在下拉框中选择磁盘")
+				return
+			}
+			a.ddElasticOpen = !a.ddElasticOpen
+			a.ddOpen = false
+			a.dirtyMain = true
+		case rPath.hit(x, y):
+			a.focusField = 1
+			a.pathE.caretFromX(15, rPath.x+10, x)
+			a.dirtyMain = true
+		case rBrowse.hit(x, y):
+			if a.running {
+				return
+			}
+			a.openBrowse()
+		case rBackup.hit(x, y):
+			if a.running {
+				return
+			}
+			a.onBackup()
+		default:
+			if a.focusField == 1 {
+				a.focusField = 0
+				a.dirtyMain = true
+			}
 		}
+	case 1:
+		switch {
+		case rRefresh.hit(x, y):
+			if a.running {
+				return
+			}
+			a.onRefresh()
+		case rSelect.hit(x, y):
+			if a.running {
+				return
+			}
+			a.ddOpen = true
+			a.ddElasticOpen = false
+			a.dirtyMain = true
+		case rPath.hit(x, y):
+			a.focusField = 1
+			a.pathE.caretFromX(15, rPath.x+10, x)
+			a.dirtyMain = true
+		case rBrowse.hit(x, y):
+			if a.running {
+				return
+			}
+			a.openBrowse()
+		case rExpand.hit(x, y):
+			if a.running {
+				return
+			}
+			a.expand = !a.expand
+			a.dirtyMain = true
+		case rRestore.hit(x, y):
+			if a.running {
+				return
+			}
+			a.onRestore()
+		default:
+			if a.focusField == 1 {
+				a.focusField = 0
+				a.dirtyMain = true
+			}
+		}
+	case 2:
+		if a.running {
+			return
+		}
+		a.editTabClick(x, y, btn)
 	}
 }
 
@@ -525,6 +594,10 @@ func (a *App) handleKey(e xproto.KeyPressEvent) {
 					}
 				}
 			}
+			return
+		}
+		if a.tab == 2 && a.editFocusIdx >= 0 && a.editFocusIdx < len(a.editEntries) {
+			a.editEntryKey(ks, ctrl, shift)
 			return
 		}
 		if a.focusField != 1 {
@@ -599,6 +672,11 @@ func (a *App) mainEntryAction(act string) {
 			a.dirtyMain = true
 		}
 	case "submit":
+		if a.tab == 2 {
+			a.focusField = 0
+			a.loadEditTab()
+			return
+		}
 		a.updateHint()
 		a.dirtyMain = true
 	case "esc":
@@ -652,6 +730,15 @@ func (a *App) handleSelectionNotify(e xproto.SelectionNotifyEvent) {
 		if a.browse != nil && e.Requestor == a.browse.win {
 			a.browse.nameE.insert(text)
 			a.dirtyBrowse = true
+		}
+	default:
+		if a.tab == 2 && e.Requestor == a.winMain && a.pasteField >= 100 {
+			idx := a.pasteField - 100
+			if idx >= 0 && idx < len(a.editEntries) {
+				a.editEntries[idx].insert(text)
+				a.editFocusIdx = idx
+				a.dirtyMain = true
+			}
 		}
 	}
 }
@@ -753,19 +840,38 @@ func (a *App) updateHint() {
 	if a.running {
 		return
 	}
+	if a.tab == 2 {
+		a.hint = ""
+		return
+	}
 	d, hasDisk := a.currentDisk()
 	p := strings.TrimSpace(a.pathE.text)
+	if a.tab == 1 {
+		switch {
+		case !hasDisk && p == "":
+			a.hint = "请选择目标磁盘，并填写或浏览选择镜像路径（.dimg）"
+		case !hasDisk:
+			a.hint = "请选择目标磁盘"
+		case p == "":
+			a.hint = "请填写或浏览选择镜像路径（.dimg）"
+		default:
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				a.hint = fmt.Sprintf("恢复模式：用镜像 %s 恢复到 %s（%s）", filepath.Base(p), d.Path, fmtSize(d.Size))
+			} else {
+				a.hint = "镜像文件不存在或为目录: " + p
+			}
+		}
+		return
+	}
 	switch {
 	case !hasDisk && p == "":
-		a.hint = "请选择磁盘，并填写或浏览选择镜像路径（.dimg）"
+		a.hint = "请选择源磁盘，并填写或浏览选择输出镜像路径（.dimg）"
 	case !hasDisk:
-		a.hint = "请选择要操作的磁盘"
+		a.hint = "请选择源磁盘"
 	case p == "":
-		a.hint = "请填写或浏览选择镜像路径（.dimg）"
+		a.hint = "请填写或浏览选择输出镜像路径（.dimg）"
 	default:
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			a.hint = fmt.Sprintf("恢复模式：用镜像 %s 恢复到 %s（%s）", filepath.Base(p), d.Path, fmtSize(d.Size))
-		} else if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
 			a.hint = fmt.Sprintf("备份模式：把 %s（%s）备份为 %s", d.Path, fmtSize(d.Size), filepath.Join(p, defaultImageName(d)))
 		} else {
 			a.hint = fmt.Sprintf("备份模式：把 %s（%s）备份到 %s", d.Path, fmtSize(d.Size), p)
@@ -937,6 +1043,11 @@ func (a *App) browseConfirm() {
 	a.closeBrowse()
 	a.pathE.set(full)
 	a.focusField = 1
+	if a.tab == 2 {
+		a.loadEditTab()
+		a.dirtyMain = true
+		return
+	}
 	a.updateHint()
 	a.dirtyMain = true
 }
@@ -1117,11 +1228,17 @@ func (a *App) onRestore() {
 	msg := fmt.Sprintf("镜像文件: %s\n镜像源盘: %s (%s，%d 个分区)\n目标磁盘: %s (%s)\n\n警告：恢复将清空目标磁盘上的全部数据，且无法撤销！",
 		filepath.Base(path), h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions), d.Path, fmtSize(d.Size))
 	elasticPath := ""
+	var growNames []string
 	for _, p := range h.Partitions {
 		if p.Elastic {
 			elasticPath = p.Path
-			break
 		}
+		if p.GrowBytes > 0 {
+			growNames = append(growNames, fmt.Sprintf("%s +%s", p.Path, fmtSize(p.GrowBytes)))
+		}
+	}
+	if len(growNames) > 0 {
+		msg += "\n\n镜像已调整分区大小（恢复时生效）: " + strings.Join(growNames, "，")
 	}
 	if elasticPath != "" {
 		if d.Size > h.DiskBytes {
@@ -1173,10 +1290,16 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 			args = append(args, "--elastic", strconv.Itoa(elasticN))
 		}
 	} else {
-		totalStages = 1 + len(h.Partitions)
-		if expand {
-			totalStages++
+		growTasks := 0
+		for _, p := range h.Partitions {
+			if p.GrowBytes > 0 {
+				growTasks++
+			}
 		}
+		if expand {
+			growTasks++
+		}
+		totalStages = 1 + len(h.Partitions) + growTasks
 		args = []string{"restore", path, d.Path}
 		hasElastic := false
 		for _, p := range h.Partitions {

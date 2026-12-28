@@ -19,6 +19,7 @@
 │       ├── render.go    # 画布、字体、控件与弹窗绘制
 │       ├── entries.go   # 文本输入 / 选区 / 光标
 │       ├── data.go      # 磁盘 / 镜像 / 文件列表逻辑
+│       ├── editor.go    # “修改镜像元数据” Tab（分区扩容 / 弹性分区）
 │       ├── go.mod
 │       └── go.sum
 ├── scripts/build.sh     # 构建脚本
@@ -52,6 +53,8 @@ dimg info /dev/sda                         # 查看整盘元数据（lsblk + sfd
 dimg backup /dev/sda /mnt/disk/sda.dimg               # 备份整盘（源盘分区需全部未挂载）
 dimg backup /dev/sda /mnt/disk/sda.dimg --elastic 2   # 备份并指定分区 2 为弹性分区
 dimg verify /mnt/disk/sda.dimg                        # 校验结构与各段 SHA-256
+dimg edit /mnt/disk/sda.dimg --grow 2=+20G --grow 3=+5G  # 修改镜像头：分区 2 扩 20G、分区 3 扩 5G
+dimg edit /mnt/disk/sda.dimg --elastic 2              # 修改镜像头：更改弹性分区
 dimg restore /mnt/disk/sda.dimg /dev/sdb              # 恢复到目标整盘（需二次确认）
 dimg restore /mnt/disk/sda.dimg /dev/sdb --expand     # 扩容最后一个分区（无弹性分区时）
 dimg restore /mnt/disk/sda.dimg /dev/sdb --no-expand  # 禁用自动扩容（忽略弹性分区标记）
@@ -82,6 +85,17 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb --no-expand  # 禁用自动扩容（忽
 - 其余文件系统（vfat/exfat 等）不支持自动扩容，备份标记或恢复时会在写入前直接报错
 - 缺少所需工具时同样在写入前报错；扩容失败时已恢复的分区数据不受影响，可手动扩容
 
+### 修改镜像元数据（`dimg edit`）
+
+镜像头预留 16KiB（JSON 尾部空格填充），后续可原地修改、无需触碰任何 payload 数据；镜像头带 `header_sha256` 校验。原始分区表、分区大小与数据永远保留在镜像头/镜像中：
+
+- `--grow <分区号>=+<大小>`：调整指定分区的目标大小（相对备份时的原始大小），支持同时指定多个（重复参数或逗号分隔，如 `--grow 2=+20G,3=+5G`）；`+0` 取消该分区扩容
+- `--elastic <分区号|分区路径|none>`：设置/更改/取消弹性分区
+- 限制：只支持**扩大**；仅支持 partclone 备份（`payload=part`）且文件系统可扩容的主分区；dd/raw 备份的分区不支持；大小必须为 1MiB 整数倍
+- 修改后布局规则：某分区扩容 Δ 后，其后所有分区在恢复时整体右移 Δ（分区大小、文件系统不变），仅扩容的分区做文件系统扩容
+- 恢复时自动应用镜像头中的扩容设置（`--no-expand` 仅禁用弹性分区/盘尾自动扩容，不影响已保存的分区扩容）
+- 编辑仅适用于新格式镜像（16KiB 预留头）；超出预留空间时会报错提示重新备份
+
 ## 镜像格式（DIMG v1，`.dimg`）
 
 纯顺序追加结构，无全局索引：
@@ -90,7 +104,7 @@ dimg restore /mnt/disk/sda.dimg /dev/sdb --no-expand  # 禁用自动扩容（忽
 DIMG0001(8B) | header JSON | __disk_head__ | 分区 payload ×N | DIMGEND1(8B) | footer JSON
 ```
 
-- `header JSON`：4 字节小端长度 + JSON，含 `format`、`version`、`source_disk`、`disk_bytes`、`sector_size`、`partition_table`（`sfdisk --dump`）、`partitions[]`、`compression`、`note`
+- `header JSON`：4 字节小端长度 + JSON，长度固定预留 16KiB（尾部空格填充，便于原地编辑），含 `format`、`version`、`source_disk`、`disk_bytes`、`sector_size`、`partition_table`（`sfdisk --dump`）、`partitions[]`（含 `payload`/`elastic`/`grow_bytes` 等可选字段）、`compression`、`note`、`header_sha256`（镜像头校验）
 - 每个 payload：`u16` 名称长度 + 名称，随后是若干 `u32` 长度 + 数据块（≤1MiB 的 zstd 压缩流片段），以 `u32 = 0` 结束
   - `__disk_head__`：源盘最前 1MiB 原始字节
   - `part:<fstype>`：`partclone.<fs> -c` 仅备份已用块，经 `zstd -T0 -3` 压缩
@@ -100,7 +114,13 @@ DIMG0001(8B) | header JSON | __disk_head__ | 分区 payload ×N | DIMGEND1(8B) |
 
 ## 图形界面
 
-下拉选择磁盘 → 输入 / 粘贴 / 浏览选择镜像路径 → 备份或恢复，带确认弹窗、进度条、已用时、日志与取消。主界面提供“弹性分区”下拉框（备份时写入镜像，可选任意主分区）以及“恢复时自动扩容到目标盘剩余空间”勾选项（默认开启；取消勾选等价于 `--no-expand`）。浏览窗口支持路径跳转、目录 / `.dimg` 列表、方向键与 Tab 操作。
+主界面分为三个 Tab：
+
+- **备份**：选择源磁盘、填写 / 粘贴 / 浏览选择输出镜像路径，可用“弹性分区”下拉框指定任意主分区；确认后开始备份
+- **恢复**：选择目标磁盘、选择镜像路径；“恢复时自动扩容到目标盘剩余空间”默认开启（优先弹性分区，未标记时扩容最后分区；取消勾选等价于 `--no-expand`）
+- **修改镜像元数据**：填写镜像路径并点击“加载”，列表展示每个分区；可输入扩容大小（如 `+20G`，留空或 0 不扩），点击“弹性分区”勾选框设置弹性分区，点击“保存修改”调用 `dimg edit` 实际写入镜像；仅 partclone 备份的可扩容分区可编辑，原始数据不受影响
+
+带确认弹窗、进度条、已用时、日志与取消。浏览窗口支持路径跳转、目录 / `.dimg` 列表、方向键与 Tab 操作。
 
 运行时要求：X11 显示服务、CJK 字体（`Noto Sans CJK`），`dimg` 与 `dimg-gui` 放同一目录（或 `dimg` 在 `PATH` / `/mnt/disk`）。暂不支持中文输入法（IME），中文路径可通过粘贴或浏览选择。
 
@@ -113,7 +133,8 @@ DIMG0001(8B) | header JSON | __disk_head__ | 分区 payload ×N | DIMGEND1(8B) |
 ## 限制
 
 - 仅整盘备份/恢复；无单分区、增量或缩容恢复
-- 扩容仅支持主分区（不支持 MBR 扩展/逻辑分区）；中间分区扩容会右移其后的分区
+- 扩容/修改镜像分区大小仅支持主分区（不支持 MBR 扩展/逻辑分区）；中间分区扩容会右移其后的分区
+- 镜像编辑仅支持扩大分区，且只支持 partclone 备份的可扩容文件系统；dd/raw 分区不支持
 - swap 及缺少 partclone 的分区按 raw 备份（包含空闲区域）
 - 不支持加密与远程传输；恢复后未用块可能残留旧数据
 - GUI 仅支持 X11、固定窗口尺寸
