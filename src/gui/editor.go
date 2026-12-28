@@ -114,8 +114,10 @@ func (a *App) loadEditTab() {
 			a.editElasticIdx = i
 		}
 		fsOK := guiExpandableFS(p.FSType)
-		a.editElasticEligible[i] = fsOK
-		a.editGrowEligible[i] = fsOK && (p.Payload == "part" || p.FSType == "swap")
+		// 与 CLI 规则一致：partclone 备份的分区可调大小；swap 无需保留内容，raw 备份同样支持。
+		sizeOK := fsOK && (p.Payload == "part" || p.FSType == "swap")
+		a.editElasticEligible[i] = sizeOK
+		a.editGrowEligible[i] = sizeOK
 		if p.GrowBytes > 0 {
 			a.editEntries[i].set(formatGrowBytes(p.GrowBytes))
 		}

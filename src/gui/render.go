@@ -490,19 +490,43 @@ func (a *App) drawDiskSelect(c *canvas, label string) {
 	drawButton(c, rRefresh, "刷新", btnSecondary, a.running)
 }
 
+// dropdownGeom 计算下拉列表的位置与行高：列表可延伸到窗口底部，选项较多时压缩行高，避免被截断。
+func (a *App) dropdownGeom(anchor rect, count int) (rect, int) {
+	itemH := 38
+	listY := anchor.y + anchor.h + 2
+	maxBottom := a.winH - 76
+	maxH := maxBottom - listY
+	if maxH < 28 {
+		maxH = 28
+	}
+	if count < 1 {
+		count = 1
+	}
+	if count*itemH+4 > maxH {
+		itemH = (maxH - 4) / count
+		if itemH < 20 {
+			itemH = 20
+		}
+	}
+	list := rect{anchor.x, listY, anchor.w, count*itemH + 4}
+	if list.y+list.h > maxBottom {
+		list.h = maxBottom - list.y
+		if list.h < 24 {
+			list.h = 24
+		}
+	}
+	return list, itemH
+}
+
 func (a *App) drawDiskDropdown(c *canvas) {
 	if !a.ddOpen {
 		return
 	}
-	itemH := 38
 	n := len(a.diskOptions)
 	if n == 0 {
 		n = 1
 	}
-	listR := rect{rSelect.x, rSelect.y + rSelect.h + 2, rSelect.w, n*itemH + 4}
-	if listR.y+listR.h > a.winH-76 {
-		listR.h = a.winH - 76 - listR.y
-	}
+	listR, itemH := a.dropdownGeom(rSelect, n)
 	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
 	for i := 0; i < len(a.diskOptions); i++ {
 		iy := listR.y + 2 + i*itemH
@@ -658,12 +682,8 @@ func (a *App) drawElasticDropdown(c *canvas) {
 	if !a.ddElasticOpen {
 		return
 	}
-	itemH := 38
 	opts := a.elasticOptions()
-	listR := rect{rElastic.x, rElastic.y + rElastic.h + 2, rElastic.w, len(opts)*itemH + 4}
-	if listR.y+listR.h > a.winH-76 {
-		listR.h = a.winH - 76 - listR.y
-	}
+	listR, itemH := a.dropdownGeom(rElastic, len(opts))
 	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
 	for i := range opts {
 		iy := listR.y + 2 + i*itemH

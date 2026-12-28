@@ -453,16 +453,16 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		}
 	}
 	if a.ddElasticOpen {
-		itemH := 38
-		listY := rElastic.y + rElastic.h + 2
+		opts := a.elasticOptions()
+		listR, itemH := a.dropdownGeom(rElastic, len(opts))
 		if rElastic.hit(x, y) {
 			a.ddElasticOpen = false
 			a.dirtyMain = true
 			return
 		}
-		if x >= rElastic.x && x < rElastic.x+rElastic.w && y >= listY+2 {
-			idx := (y - (listY + 2)) / itemH
-			if idx >= 0 && idx < len(a.elasticOptions()) {
+		if x >= listR.x && x < listR.x+listR.w && y >= listR.y+2 && y < listR.y+listR.h {
+			idx := (y - (listR.y + 2)) / itemH
+			if idx >= 0 && idx < len(opts) && listR.y+2+idx*itemH+itemH <= listR.y+listR.h {
 				a.elasticSel = idx
 				a.ddElasticOpen = false
 				a.dirtyMain = true
@@ -474,16 +474,15 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		return
 	}
 	if a.ddOpen {
-		itemH := 38
-		listY := rSelect.y + rSelect.h + 2
+		listR, itemH := a.dropdownGeom(rSelect, len(a.diskOptions))
 		if rSelect.hit(x, y) {
 			a.ddOpen = false
 			a.dirtyMain = true
 			return
 		}
-		if x >= rSelect.x && x < rSelect.x+rSelect.w && y >= listY+2 {
-			idx := (y - (listY + 2)) / itemH
-			if idx >= 0 && idx < len(a.diskOptions) {
+		if x >= listR.x && x < listR.x+listR.w && y >= listR.y+2 && y < listR.y+listR.h {
+			idx := (y - (listR.y + 2)) / itemH
+			if idx >= 0 && idx < len(a.diskOptions) && listR.y+2+idx*itemH+itemH <= listR.y+listR.h {
 				if a.selectedDisk != idx {
 					a.elasticSel = 0
 				}

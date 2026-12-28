@@ -617,6 +617,9 @@ func backup(disk, image, elastic string) error {
 		} else {
 			p.Payload = "raw"
 		}
+		if p.Elastic && p.Payload != "part" && p.FSType != "swap" {
+			return fmt.Errorf("分区 %s 设为自动扩容需要 partclone 备份，但缺少工具 %s", p.Path, pc)
+		}
 	}
 	h.signHeader()
 	if _, err := os.Stat(image); err == nil {
@@ -1603,6 +1606,13 @@ func editImage(image string, elasticChanged bool, elasticArg string, growSpecs [
 			}
 			if err := validateElasticPartition(&h, p); err != nil {
 				return err
+			}
+			// swap 无需保留内容，即使以 raw/dd 备份也可通过 mkswap 重建并设为自动扩容
+			if p.Payload != "part" && p.FSType != "swap" {
+				if p.Payload == "raw" {
+					return fmt.Errorf("分区 %s 是 dd/raw 方式备份的，不支持设为自动扩容分区", p.Path)
+				}
+				return fmt.Errorf("镜像未记录分区 %s 的备份方式，请重新备份后再编辑", p.Path)
 			}
 			for i := range h.Partitions {
 				h.Partitions[i].Elastic = h.Partitions[i].PartN == p.PartN
