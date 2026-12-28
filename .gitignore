@@ -1,0 +1,12 @@
+# 构建产物
+/dimg
+/dimg-gui
+
+# 运行时/测试产物
+*.partial
+*.dimg
+*.lpe
+*.log
+
+# 本地工作区数据
+.workbuddy/
