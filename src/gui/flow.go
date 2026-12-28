@@ -31,7 +31,7 @@ type opFlow struct {
 }
 
 func (a *App) flowButtonRects() (cancel, ok rect, hasCancel, hasOK bool) {
-	bottomY := a.winH - 12 - 20 - 42
+	bottomY := a.winH - 22 - 42
 	okW := 130
 	switch a.flow.phase {
 	case flowConfirm:

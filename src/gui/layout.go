@@ -28,15 +28,15 @@ func (a *App) layoutMain() {
 	}
 	a.winW, a.winH = W, H
 
-	// 标签页
-	rTabBackup = rect{20, 10, 112, 42}
-	rTabRestore = rect{136, 10, 112, 42}
-	rTabEdit = rect{252, 10, 176, 42}
+	// 简洁标签栏（下划线风格）
+	rTabBackup = rect{24, 6, 96, 38}
+	rTabRestore = rect{126, 6, 96, 38}
+	rTabEdit = rect{228, 6, 168, 38}
 
-	fieldX := 120
-	rightPad := 32
+	fieldX := 112
+	rightPad := 28
 	rowH := 38
-	y1 := 100
+	y1 := 76
 	y2 := y1 + 54
 	y3 := y2 + 54
 	btnW := 94
@@ -49,7 +49,7 @@ func (a *App) layoutMain() {
 	rExpand = rect{fieldX, y3 + 3, W - rightPad - fieldX, 28}
 	noticeY = y3 + 54
 
-	bottomY := H - 12 - 20 - 42
+	bottomY := H - 22 - 42
 	rBackup = rect{W - rightPad - 190, bottomY, 190, 42}
 	rRestore = rect{W - rightPad - 190, bottomY, 190, 42}
 

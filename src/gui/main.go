@@ -654,6 +654,9 @@ func (a *App) mainEntryAction(act string) {
 	if act == "edit" || act == "paste" || act == "cut" {
 		a.notice = ""
 		a.noticeErr = false
+		if a.tab == 2 {
+			a.editErr = ""
+		}
 	}
 	switch act {
 	case "paste":
@@ -804,7 +807,7 @@ func (a *App) loadDisks() error {
 }
 
 func (a *App) elasticOptions() []string {
-	opts := []string{"不设置（不启用弹性分区扩容）"}
+	opts := []string{"不设置（不自动扩容）"}
 	d, ok := a.currentDisk()
 	if !ok {
 		return opts
@@ -1180,7 +1183,7 @@ func (a *App) onBackup() {
 	lines := []string{
 		fmt.Sprintf("源磁盘: %s（%s，%d 个分区）", d.Path, fmtSize(d.Size), len(d.Children)),
 		fmt.Sprintf("输出镜像: %s", target),
-		fmt.Sprintf("弹性分区: %s", elasticDesc),
+		fmt.Sprintf("自动扩容分区: %s", elasticDesc),
 		"",
 	}
 	if exists {
@@ -1254,23 +1257,24 @@ func (a *App) onRestore() {
 			growNames = append(growNames, fmt.Sprintf("%s +%s", p.Path, fmtSize(p.GrowBytes)))
 		}
 	}
-	if len(growNames) > 0 {
-		msg += "\n\n镜像已调整分区大小（恢复时生效）: " + strings.Join(growNames, "，")
-	}
-	if elasticPath != "" {
-		if d.Size > h.DiskBytes {
-			msg += fmt.Sprintf("\n\n镜像弹性分区: %s，恢复后将自动扩容到目标盘剩余空间（必要时后续分区相应右移）。", elasticPath)
-		} else {
-			msg += fmt.Sprintf("\n\n镜像弹性分区: %s，但目标盘没有多余空间，将跳过扩容。", elasticPath)
+	if !a.expand {
+		msg += "\n\n未勾选自动扩容：将按镜像原始分区元数据恢复（不应用修改后的分区大小和自动扩容设置）。"
+	} else {
+		if len(growNames) > 0 {
+			msg += "\n\n将应用镜像中调整的分区大小: " + strings.Join(growNames, "，")
 		}
-		if !a.expand {
-			msg += "\n已取消勾选自动扩容，本次不会扩容。"
-		}
-	} else if a.expand {
-		if d.Size > h.DiskBytes {
-			msg += "\n\n已勾选扩容：恢复完成后将把最后一个分区及其文件系统扩展到目标盘剩余空间。"
-		} else {
-			msg += "\n\n已勾选扩容：但目标盘没有多余空间，将跳过扩容。"
+		if elasticPath != "" {
+			if d.Size > h.DiskBytes {
+				msg += fmt.Sprintf("\n\n自动扩容分区: %s，恢复后将自动扩展到目标盘剩余空间（必要时后续分区相应右移）。", elasticPath)
+			} else {
+				msg += fmt.Sprintf("\n\n自动扩容分区: %s，但目标盘没有多余空间，将跳过扩容。", elasticPath)
+			}
+		} else if len(growNames) == 0 {
+			if d.Size > h.DiskBytes {
+				msg += "\n\n已勾选自动扩容：恢复完成后将把最后一个分区及其文件系统扩展到目标盘剩余空间。"
+			} else {
+				msg += "\n\n已勾选自动扩容：但目标盘没有多余空间，将跳过扩容。"
+			}
 		}
 	}
 	a.flow = &opFlow{
@@ -1308,27 +1312,30 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 			args = append(args, "--elastic", strconv.Itoa(elasticN))
 		}
 	} else {
+		hasElastic := false
+		hasHeaderGrow := false
 		growTasks := 0
 		for _, p := range h.Partitions {
+			if p.Elastic {
+				hasElastic = true
+			}
 			if p.GrowBytes > 0 {
+				hasHeaderGrow = true
 				growTasks++
 			}
 		}
 		if expand {
-			growTasks++
+			if hasElastic {
+				growTasks++
+			} else if !hasHeaderGrow {
+				growTasks++
+			}
 		}
 		totalStages = 1 + len(h.Partitions) + growTasks
 		args = []string{"restore", path, d.Path}
-		hasElastic := false
-		for _, p := range h.Partitions {
-			if p.Elastic {
-				hasElastic = true
-				break
-			}
-		}
 		if !expand {
 			args = append(args, "--no-expand")
-		} else if !hasElastic {
+		} else if !hasElastic && !hasHeaderGrow {
 			args = append(args, "--expand")
 		}
 		title = "正在恢复镜像到 " + d.Path

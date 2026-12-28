@@ -421,8 +421,6 @@ func (a *App) renderMain() {
 	}
 	W, H := a.winW, a.winH
 	c := newCanvas(W, H, colBg)
-	// 标签页内容面板
-	c.rbox(12, 48, W-24, H-60, 10, colSurface, colBorder)
 	a.drawTabs(c)
 	if a.flow != nil {
 		a.renderFlow(c)
@@ -450,25 +448,22 @@ func (a *App) drawTabs(c *canvas) {
 		{rTabRestore, "恢复", 1},
 		{rTabEdit, "修改镜像元数据", 2},
 	}
+	// 标签栏底部分隔线
+	c.fill(0, 43, a.winW, 1, colBorder)
 	for _, t := range tabs {
 		if a.tab == t.idx {
-			// 激活标签：更高、与内容面板融为一体，顶部/侧边强调
-			c.rbox(t.r.x, 10, t.r.w, 42, 9, colSurface, colAccent)
-			c.fill(t.r.x+2, 44, t.r.w-4, 8, colSurface)
-			c.fill(t.r.x+10, 10, t.r.w-20, 3, colAccent)
 			w := tw(15, t.label)
-			c.text(15, t.r.x+(t.r.w-w)/2, vtop(15, 10, 38), colText, t.label)
+			c.text(15, t.r.x+(t.r.w-w)/2, vtop(15, t.r.y, t.r.h-3), colText, t.label)
+			c.fill(t.r.x+8, 41, t.r.w-16, 2, colAccent)
 		} else {
-			// 未激活标签：下沉、略暗，与面板之间保留分隔线
-			c.rbox(t.r.x+4, 17, t.r.w-8, 31, 7, colTabBg, colBorder)
 			w := tw(14, t.label)
-			c.text(14, t.r.x+4+(t.r.w-8-w)/2, vtop(14, 17, 31), colMuted, t.label)
+			c.text(14, t.r.x+(t.r.w-w)/2, vtop(14, t.r.y, t.r.h-3), colMuted, t.label)
 		}
 	}
 }
 
 func (a *App) drawDiskSelect(c *canvas, label string) {
-	c.text(15, 36, vtop(15, rSelect.y, rSelect.h), colText, label)
+	c.text(15, 32, vtop(15, rSelect.y, rSelect.h), colText, label)
 	selBorder := colBorder
 	if a.ddOpen {
 		selBorder = colAccent
@@ -532,29 +527,29 @@ func (a *App) drawHintOrNotice(c *canvas) {
 			if i >= 6 {
 				break
 			}
-			c.text(14, 36, y, col, ln)
+			c.text(14, 32, y, col, ln)
 			y += 22
 		}
 		return
 	}
-	c.text(14, 36, noticeY, colMuted, fitText(14, a.hint, W-72))
+	c.text(14, 32, noticeY, colMuted, fitText(14, a.hint, W-72))
 }
 
 func (a *App) renderBackupTab(c *canvas) {
 	a.drawDiskSelect(c, "源磁盘")
 
-	c.text(15, 36, vtop(15, rPath.y, rPath.h), colText, "输出镜像")
+	c.text(15, 32, vtop(15, rPath.y, rPath.h), colText, "输出镜像")
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
 	// 弹性分区
-	c.text(15, 36, vtop(15, rElastic.y, rElastic.h), colText, "弹性分区")
+	c.text(15, 32, vtop(15, rElastic.y, rElastic.h), colText, "自动扩容")
 	eb := colBorder
 	if a.ddElasticOpen {
 		eb = colAccent
 	}
 	c.rbox(rElastic.x, rElastic.y, rElastic.w, rElastic.h, 6, colInput, eb)
-	eText := "不设置（不启用弹性分区扩容）"
+	eText := "不设置（不自动扩容）"
 	eCol := colMuted
 	if opts := a.elasticOptions(); len(opts) > 0 {
 		sel := a.elasticSel
@@ -572,7 +567,7 @@ func (a *App) renderBackupTab(c *canvas) {
 
 	a.drawHintOrNotice(c)
 
-	c.fill(28, edDividerY, a.winW-56, 1, colBorder)
+	c.fill(24, edDividerY, a.winW-48, 1, colBorder)
 	drawButton(c, rBackup, "开始备份", btnPrimary, a.running)
 
 	a.drawDiskDropdown(c)
@@ -606,7 +601,7 @@ func (a *App) drawElasticDropdown(c *canvas) {
 func (a *App) renderRestoreTab(c *canvas) {
 	a.drawDiskSelect(c, "目标磁盘")
 
-	c.text(15, 36, vtop(15, rPath.y, rPath.h), colText, "输入镜像")
+	c.text(15, 32, vtop(15, rPath.y, rPath.h), colText, "输入镜像")
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
@@ -627,11 +622,11 @@ func (a *App) renderRestoreTab(c *canvas) {
 		expCol = colMuted
 	}
 	c.text(14, rExpand.x+28, vtop(14, rExpand.y, rExpand.h), expCol,
-		fitText(14, "恢复时自动扩容到目标盘剩余空间（优先弹性分区，未标记时扩容最后分区）", rExpand.w-28))
+		fitText(14, "自动扩容（应用镜像中调整的分区大小；未勾选则按原始元数据恢复）", rExpand.w-28))
 
 	a.drawHintOrNotice(c)
 
-	c.fill(28, edDividerY, a.winW-56, 1, colBorder)
+	c.fill(24, edDividerY, a.winW-48, 1, colBorder)
 	drawButton(c, rRestore, "开始恢复", btnDanger, a.running)
 
 	a.drawDiskDropdown(c)

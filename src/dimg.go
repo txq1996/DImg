@@ -788,26 +788,24 @@ func restore(image, target string, expand, noExpand bool) error {
 	if targetSize < h.DiskBytes {
 		return fmt.Errorf("目标盘容量不足: 需要 %d，实际 %d 字节", h.DiskBytes, targetSize)
 	}
-	elasticN := 0
-	for _, p := range h.Partitions {
-		if p.Elastic {
-			if elasticN != 0 {
-				return fmt.Errorf("镜像中标记了多个弹性分区，无法自动扩容")
+	var plan *restorePlan
+	if noExpand {
+		fmt.Println("已禁用自动扩容：将按镜像原始分区元数据恢复。")
+	} else {
+		elasticN := 0
+		for _, p := range h.Partitions {
+			if p.Elastic {
+				if elasticN != 0 {
+					return fmt.Errorf("镜像中标记了多个自动扩容分区，无法自动扩容")
+				}
+				elasticN = p.PartN
 			}
-			elasticN = p.PartN
 		}
-	}
-	wantExpand := false
-	if !noExpand {
-		if elasticN > 0 {
-			wantExpand = true
-		} else if expand {
-			wantExpand = true
+		wantExpand := elasticN > 0 || expand
+		plan, err = planRestoreLayout(h, target, targetSize, wantExpand, elasticN)
+		if err != nil {
+			return err
 		}
-	}
-	plan, err := planRestoreLayout(h, target, targetSize, wantExpand, elasticN)
-	if err != nil {
-		return err
 	}
 	if plan != nil {
 		if targetSize < plan.requiredBytes {
@@ -1513,6 +1511,9 @@ func editImage(image string, elasticChanged bool, elasticArg string, growSpecs [
 			}
 			for i := range h.Partitions {
 				h.Partitions[i].Elastic = h.Partitions[i].PartN == p.PartN
+				if h.Partitions[i].PartN == p.PartN {
+					h.Partitions[i].GrowBytes = 0
+				}
 			}
 		}
 	}
@@ -1542,6 +1543,9 @@ func editImage(image string, elasticChanged bool, elasticArg string, growSpecs [
 		if amt == 0 {
 			p.GrowBytes = 0
 			continue
+		}
+		if p.Elastic {
+			return fmt.Errorf("分区 %s 已设为自动扩容分区，不能再设置固定扩容大小", p.Path)
 		}
 		if amt%(1024*1024) != 0 {
 			return fmt.Errorf("分区 %s 的扩容大小必须为 1MiB 的整数倍: %s", p.Path, amtStr)
@@ -1886,11 +1890,14 @@ func usage() {
   backup/restore 需要 root 权限。restore 会清空并覆盖目标磁盘。
   备份源盘分区必须未挂载。目标镜像应写入外部磁盘或网络挂载目录。
   目标盘容量不能小于镜像。
-  --elastic 指定弹性分区（任意主分区，文件系统需为 ext2/3/4、ntfs、xfs、
-  btrfs、swap），恢复时会自动把该分区扩容到目标盘剩余空间（其它分区右移）。
-  --expand 用于未标记弹性分区的镜像：扩容最后一个分区；--no-expand 禁用扩容。
+  --elastic 指定自动扩容分区（即弹性分区，任意主分区，文件系统需为
+  ext2/3/4、ntfs、xfs、btrfs、swap），恢复时自动扩容到目标盘剩余空间。
+  --expand 用于未做任何修改的镜像：扩容最后一个分区。
+  --no-expand 禁用自动扩容：恢复使用镜像原始分区元数据，忽略已修改的分区大小
+  与自动扩容分区设置。
   edit 只修改镜像头（预留 16KiB，可重复编辑），不改动原始分区数据；--grow 支持
   同时指定多个分区（可重复或逗号分隔），如 --grow 2=+20G --grow 3=+5G，
-  +0 表示取消该分区扩容；仅支持 partclone 备份且可扩容的主分区（仅扩大）。
+  +0 表示取消该分区扩容；仅支持 partclone 备份且可扩容的主分区（仅扩大），
+  swap 例外；设为自动扩容的分区不能再设置固定扩容大小。
   暂不支持缩容恢复；包含扩展分区的 MBR 磁盘不支持扩容/调整。`)
 }
