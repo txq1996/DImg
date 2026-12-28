@@ -40,6 +40,8 @@ type progState struct {
 	log       string
 	stages    []stageItem
 	logs      []string
+	speed     float64
+	bytes     uint64
 }
 
 type browser struct {
@@ -240,11 +242,20 @@ func (a *App) newWindow(w, h int, title string) (xproto.Window, xproto.Gcontext,
 		xproto.EventMaskButtonRelease | xproto.EventMaskPointerMotion |
 		xproto.EventMaskExposure | xproto.EventMaskStructureNotify |
 		xproto.EventMaskFocusChange | xproto.EventMaskPropertyChange)
-	if err := xproto.CreateWindowChecked(a.conn, byte(a.scr.RootDepth), win, a.scr.Root, 0, 0,
+	wx := (int(a.scr.WidthInPixels) - w) / 2
+	wy := (int(a.scr.HeightInPixels) - h) / 2
+	if wx < 0 {
+		wx = 0
+	}
+	if wy < 0 {
+		wy = 0
+	}
+	if err := xproto.CreateWindowChecked(a.conn, byte(a.scr.RootDepth), win, a.scr.Root, int16(wx), int16(wy),
 		uint16(w), uint16(h), 0, xproto.WindowClassInputOutput, a.scr.RootVisual,
 		xproto.CwBackPixel|xproto.CwEventMask, []uint32{0x1e1f22, mask}).Check(); err != nil {
 		fatal("CreateWindow", err)
 	}
+	a.setWindowIcon(win)
 	tb := []byte(title)
 	xproto.ChangeProperty(a.conn, xproto.PropModeReplace, win, a.atoms.netWmName, a.atoms.utf8, 8, uint32(len(tb)), tb)
 	xproto.ChangeProperty(a.conn, xproto.PropModeReplace, win, a.atoms.wmName, a.atoms.str, 8, uint32(len(tb)), tb)
@@ -270,8 +281,16 @@ func (a *App) newWindow(w, h int, title string) (xproto.Window, xproto.Gcontext,
 }
 
 func (a *App) setMinSizeHints() {
-	// ICCCM WM_NORMAL_HINTS: PMinSize | PBaseSize, 允许自由放大，最小 720x560
-	vals := []uint32{0x10 | 0x100, 0, 0, uint32(mainW), uint32(mainH), minWinW, minWinH,
+	// ICCCM WM_NORMAL_HINTS: USPosition | PMinSize | PBaseSize
+	wx := (int(a.scr.WidthInPixels) - mainW) / 2
+	wy := (int(a.scr.HeightInPixels) - mainH) / 2
+	if wx < 0 {
+		wx = 0
+	}
+	if wy < 0 {
+		wy = 0
+	}
+	vals := []uint32{0x1 | 0x10 | 0x100, uint32(wx), uint32(wy), uint32(mainW), uint32(mainH), minWinW, minWinH,
 		0, 0, 0, 0, 0, 0, 0, 0, minWinW, minWinH, 0}
 	buf := make([]byte, len(vals)*4)
 	for i, v := range vals {
@@ -505,14 +524,12 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 			a.ddElasticOpen = false
 			a.dirtyMain = true
 		case rAdvBackup.hit(x, y):
-			if a.running {
+			if a.running || a.advBackup {
 				return
 			}
-			a.advBackup = !a.advBackup
-			if !a.advBackup {
-				a.elasticSel = 0
-				a.ddElasticOpen = false
-			}
+			a.advBackup = true
+			a.elasticSel = 0
+			a.ddElasticOpen = false
 			a.ddOpen = false
 			a.layoutMain()
 			a.dirtyMain = true
@@ -571,10 +588,10 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 			}
 			a.openBrowse()
 		case rAdvRestore.hit(x, y):
-			if a.running {
+			if a.running || a.advRestore {
 				return
 			}
-			a.advRestore = !a.advRestore
+			a.advRestore = true
 			a.layoutMain()
 			a.dirtyMain = true
 		case rExpand.hit(x, y):
@@ -1331,15 +1348,15 @@ func fsLabel(fs string) string {
 
 func buildOpStages(kind string, d diskInfo, h *imageHeader) []stageItem {
 	if kind == "backup" {
-		stages := []stageItem{{name: "磁盘头部 1MiB"}}
+		stages := []stageItem{{name: "磁盘头部 1MiB", size: 1 << 20}}
 		for _, p := range d.Children {
-			stages = append(stages, stageItem{name: fmt.Sprintf("%s (%s)", p.Path, fsLabel(p.FSType))})
+			stages = append(stages, stageItem{name: fmt.Sprintf("%s (%s)", p.Path, fsLabel(p.FSType)), size: p.Size})
 		}
 		return stages
 	}
-	stages := []stageItem{{name: "磁盘头部 / 分区表"}}
+	stages := []stageItem{{name: "磁盘头部 / 分区表", size: 1 << 20}}
 	for _, p := range h.Partitions {
-		stages = append(stages, stageItem{name: fmt.Sprintf("%s (%s)", p.Path, fsLabel(p.FSType))})
+		stages = append(stages, stageItem{name: fmt.Sprintf("%s (%s)", p.Path, fsLabel(p.FSType)), size: p.Size})
 	}
 	return stages
 }
@@ -1411,7 +1428,10 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	a.flow.title = title
 	a.flow.start = flowStart
 	a.flow.resultMsg = ""
-	a.flow.logScroll = 0
+	a.flow.outPath = ""
+	if kind == "backup" {
+		a.flow.outPath = path
+	}
 	a.flow.stopConfirm = false
 	a.flow.onCancel = func() {
 		a.opCanceled = true
@@ -1434,6 +1454,20 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 		stages := cloneStages(initStages)
 		var logs []string
 		cur := 0
+		lastTime := time.Now()
+		lastBytes := uint64(0)
+		speed := 0.0
+		processedBytes := func() uint64 {
+			var total uint64
+			for _, st := range stages {
+				if st.status == stageDone || st.status == stageFail {
+					total += st.size
+				} else if st.status == stageRunning && st.size > 0 {
+					total += uint64(float64(st.size) * st.frac)
+				}
+			}
+			return total
+		}
 
 		overall := func() float64 {
 			if len(stages) == 0 {
@@ -1450,9 +1484,27 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 			return sum / float64(len(stages)) * 100
 		}
 		postProgress := func() {
+			now := time.Now()
+			bytes := processedBytes()
+			if dt := now.Sub(lastTime).Seconds(); dt >= 0.05 {
+				if bytes > lastBytes {
+					inst := float64(bytes-lastBytes) / dt
+					if speed == 0 {
+						speed = inst
+					} else {
+						speed = speed*0.65 + inst*0.35
+					}
+				} else if dt > 1.0 {
+					speed *= 0.5
+				}
+				lastBytes = bytes
+				lastTime = now
+			}
 			stCopy := cloneStages(stages)
 			lgCopy := append([]string(nil), logs...)
 			ov := overall()
+			sp := speed
+			by := bytes
 			name := ""
 			frac := 0.0
 			if cur >= 0 && cur < len(stages) {
@@ -1463,6 +1515,8 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 				a.prog.stages = stCopy
 				a.prog.logs = lgCopy
 				a.prog.overall = ov
+				a.prog.speed = sp
+				a.prog.bytes = by
 				a.prog.stageName = name
 				a.prog.frac = frac
 				a.dirtyMain = true

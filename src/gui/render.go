@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	mainW   = 840
-	mainH   = 660
+	mainW   = 780
+	mainH   = 560
 	browseW = 780
 	browseH = 700
 )
@@ -451,15 +451,15 @@ func (a *App) drawTabs(c *canvas) {
 		{rTabEdit, "修改", 2},
 	}
 	// 标签栏底部分隔线
-	c.fill(0, 43, a.winW, 1, colBorder)
+	c.fill(0, 36, a.winW, 1, colBorder)
 	for _, t := range tabs {
 		if a.tab == t.idx {
-			w := tw(15, t.label)
-			c.text(15, t.r.x+(t.r.w-w)/2, vtop(15, t.r.y, t.r.h-3), colText, t.label)
-			c.fill(t.r.x+8, 41, t.r.w-16, 2, colAccent)
-		} else {
 			w := tw(14, t.label)
-			c.text(14, t.r.x+(t.r.w-w)/2, vtop(14, t.r.y, t.r.h-3), colMuted, t.label)
+			c.text(14, t.r.x+(t.r.w-w)/2, vtop(14, t.r.y, t.r.h-2), colText, t.label)
+			c.fill(t.r.x+8, 34, t.r.w-16, 2, colAccent)
+		} else {
+			w := tw(13, t.label)
+			c.text(13, t.r.x+(t.r.w-w)/2, vtop(13, t.r.y, t.r.h-2), colMuted, t.label)
 		}
 	}
 }
@@ -546,16 +546,16 @@ func (a *App) drawHintOrNotice(c *canvas) {
 			col = colAccent
 		}
 		y := noticeY
-		for i, ln := range wrapText(14, a.notice, W-72) {
+		for i, ln := range wrapText(13, a.notice, W-56) {
 			if i >= 6 {
 				break
 			}
-			c.text(14, 32, y, col, ln)
-			y += 22
+			c.text(13, 32, y, col, ln)
+			y += 20
 		}
 		return
 	}
-	c.text(14, 32, noticeY, colMuted, fitText(14, a.hint, W-72))
+	c.text(13, 32, noticeY, colMuted, fitText(13, a.hint, W-56))
 }
 
 func (a *App) renderBackupTab(c *canvas) {
@@ -565,9 +565,10 @@ func (a *App) renderBackupTab(c *canvas) {
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
-	// 高级选项：默认不勾选，勾选后才可设置自动扩容分区
-	drawCheckboxRow(c, rAdvBackup, a.advBackup, "高级选项", !a.running)
-	if a.advBackup {
+	// 高级选项：默认不勾选；勾选后隐藏该复选框，只显示自动扩容设置
+	if !a.advBackup {
+		drawCheckboxRow(c, rAdvBackup, false, "高级选项", !a.running)
+	} else {
 		c.text(15, 32, vtop(15, rElastic.y, rElastic.h), colText, "自动扩容")
 		eb := colBorder
 		if a.ddElasticOpen {
@@ -631,9 +632,10 @@ func (a *App) renderRestoreTab(c *canvas) {
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
-	// 高级选项：默认不勾选；勾选后才可设置自动扩容
-	drawCheckboxRow(c, rAdvRestore, a.advRestore, "高级选项", !a.running)
-	if a.advRestore {
+	// 高级选项：默认不勾选；勾选后隐藏该复选框，只显示自动扩容设置
+	if !a.advRestore {
+		drawCheckboxRow(c, rAdvRestore, false, "高级选项", !a.running)
+	} else {
 		drawCheckboxRow(c, rExpand, a.expand, "自动扩容（应用修改后的分区大小与自动扩容分区）", !a.running)
 	}
 

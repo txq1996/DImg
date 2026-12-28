@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	edRowStep = 46
-	edRowH    = 42
+	edRowStep = 40
+	edRowH    = 36
 )
 
 func guiExpandableFS(fs string) bool {
@@ -43,16 +43,16 @@ func formatGrowBytes(b uint64) string {
 }
 
 func (a *App) editSaveRect() rect {
-	return rect{a.winW - 32 - 110, edSaveY, 110, 38}
+	return rect{a.winW - 20 - 96, edSaveY, 96, 38}
 }
 
 func (a *App) editRowGrowRect(rowY int) rect {
-	ex := a.winW - 32 - 150
-	return rect{ex - 20 - 150, rowY + 4, 150, 34}
+	ex := a.winW - 20 - 128
+	return rect{ex - 16 - 136, rowY + 3, 136, 30}
 }
 
 func (a *App) editRowElasticRect(rowY int) rect {
-	return rect{a.winW - 32 - 150, rowY + 4, 150, 34}
+	return rect{a.winW - 20 - 128, rowY + 3, 128, 30}
 }
 
 func (a *App) editRowsVisible() int {
@@ -342,8 +342,8 @@ func (a *App) editorSave() {
 
 func (a *App) renderEditTab(c *canvas) {
 	W := a.winW
-	c.text(15, 32, vtop(15, rEditPath.y, rEditPath.h), colText, "镜像路径")
-	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "镜像路径（.dimg）", 15)
+	c.text(14, 32, vtop(14, rEditPath.y, rEditPath.h), colText, "镜像路径")
+	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "镜像路径（.dimg）", 14)
 	drawButton(c, rEditBrowse, "浏览...", btnSecondary, a.running)
 	drawButton(c, rEditLoad, "加载", btnSecondary, a.running)
 
@@ -363,10 +363,10 @@ func (a *App) renderEditTab(c *canvas) {
 	} else {
 		h := a.editHeader
 		info := fmt.Sprintf("%s · %s · %d 个分区", h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions))
-		c.text(13, 32, edInfoY, colMuted, fitText(13, info, W-64))
-		c.text(13, 32, edColHdrY, colMuted, "分区")
-		c.text(13, growX, edColHdrY, colMuted, "扩容大小")
-		c.text(13, elasticX, edColHdrY, colMuted, "自动扩容")
+		c.text(12, 32, edInfoY, colMuted, fitText(12, info, W-56))
+		c.text(12, 32, edColHdrY, colMuted, "分区")
+		c.text(12, growX, edColHdrY, colMuted, "扩容大小")
+		c.text(12, elasticX, edColHdrY, colMuted, "自动扩容")
 
 		visible := a.editRowsVisible()
 		n := len(h.Partitions)
@@ -393,18 +393,18 @@ func (a *App) renderEditTab(c *canvas) {
 				fs = "未知"
 			}
 			label := fmt.Sprintf("%s  %s  %s", p.Path, fs, fmtSize(p.Size))
-			c.text(14, 36, vtop(14, rowY, edRowH), colText, fitText(14, label, growX-48))
+			c.text(13, 36, vtop(13, rowY, edRowH), colText, fitText(13, label, growX-48))
 
 			growR := a.editRowGrowRect(rowY)
 			if a.editGrowEligible[idx] && idx != a.editElasticIdx {
-				drawEntry(c, growR, &a.editEntries[idx], a.editFocusIdx == idx, "+20G", 14)
+				drawEntry(c, growR, &a.editEntries[idx], a.editFocusIdx == idx, "+20G", 13)
 			} else {
 				c.rbox(growR.x, growR.y, growR.w, growR.h, 6, colDisabled, colBorder)
 				txt := "不支持"
 				if a.editGrowEligible[idx] && idx == a.editElasticIdx {
 					txt = "—"
 				}
-				c.text(13, growR.x+10, vtop(13, growR.y, growR.h), colMuted, fitText(13, txt, growR.w-20))
+				c.text(12, growR.x+10, vtop(12, growR.y, growR.h), colMuted, fitText(12, txt, growR.w-20))
 			}
 
 			er := a.editRowElasticRect(rowY)
@@ -423,7 +423,7 @@ func (a *App) renderEditTab(c *canvas) {
 			if !a.editElasticEligible[idx] {
 				ecol = colMuted
 			}
-			c.text(14, cb.x+26, vtop(14, rowY, edRowH), ecol, "自动扩容")
+			c.text(13, cb.x+26, vtop(13, rowY, edRowH), ecol, "自动扩容")
 		}
 		if n > visible {
 			trackX := W - 18
@@ -441,13 +441,13 @@ func (a *App) renderEditTab(c *canvas) {
 			c.rrect(trackX, thumbY, 4, thumbH, 2, colMuted)
 		}
 		if a.editErr != "" {
-			c.text(13, 32, edErrorY, colErr, fitText(13, a.editErr, W-64))
+			c.text(12, 32, edErrorY, colErr, fitText(12, a.editErr, W-56))
 		} else if a.notice != "" {
 			col := colOk
 			if a.noticeErr {
 				col = colErr
 			}
-			c.text(13, 32, edErrorY, col, fitText(13, a.notice, W-64))
+			c.text(12, 32, edErrorY, col, fitText(12, a.notice, W-56))
 		}
 	}
 	c.fill(24, edDividerY, W-48, 1, colBorder)
