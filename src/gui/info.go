@@ -1,14 +1,10 @@
 package main
 
 import (
-	"context"
 	"image/color"
 	"os"
-	"os/exec"
-	"regexp"
 	"runtime"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"time"
 )
@@ -31,32 +27,6 @@ type infoRow struct {
 	h       int
 	gap     int
 	divider bool
-}
-
-var (
-	reBusyBox   = regexp.MustCompile(`(?i)BusyBox\s+v([0-9][^\s]*)`)
-	reUtilLinux = regexp.MustCompile(`util-linux\s+([0-9][^\s]*)`)
-	reCoreutils = regexp.MustCompile(`coreutils\)\s+([0-9][^\s]*)`)
-	reVersion   = regexp.MustCompile(`v?([0-9]+\.[0-9][0-9A-Za-z.+~-]*)`)
-)
-
-func toolExists(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
-}
-
-func toolOutput(name string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-	defer cancel()
-	out, _ := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	return string(out)
-}
-
-func firstGroup(out string, re *regexp.Regexp) string {
-	if m := re.FindStringSubmatch(out); len(m) > 1 {
-		return m[1]
-	}
-	return ""
 }
 
 func formatBuildDate(s string) string {
@@ -110,134 +80,9 @@ func buildMetadata() (string, string) {
 	return date, commit
 }
 
-func toolInfoRow(label, version string, tools []string) infoRow {
-	var have, miss []string
-	for _, t := range tools {
-		if toolExists(t) {
-			have = append(have, t)
-		} else {
-			miss = append(miss, t)
-		}
-	}
-	head := label
-	if version != "" {
-		if head != "" {
-			head += " " + version
-		} else {
-			head = version
-		}
-	}
-	if len(have) == 0 {
-		text := head
-		list := strings.Join(tools, "/")
-		if text == "" {
-			text = list + "  未安装"
-		} else if len(tools) > 0 && head != list {
-			text += "  未安装（" + list + "）"
-		} else {
-			text += "  未安装"
-		}
-		return infoRow{text: text, px: fontSmall, col: colMuted, h: 16}
-	}
-	if head == "" {
-		head = strings.Join(tools, "/")
-	}
-	text := head
-	if len(miss) > 0 {
-		text += " · " + strings.Join(have, "/") + "（缺少 " + strings.Join(miss, "/") + "）"
-	} else if len(tools) > 0 && !strings.Contains(head, tools[0]) {
-		text += " · " + strings.Join(tools, "/")
-	}
-	return infoRow{text: text, px: fontSmall, col: colText, h: 16}
-}
-
-func buildToolRows() []infoRow {
-	var rows []infoRow
-
-	utilVer := firstGroup(toolOutput("lsblk", "--version"), reUtilLinux)
-	rows = append(rows, toolInfoRow("util-linux", utilVer, []string{"lsblk", "sfdisk", "blockdev", "wipefs", "mkswap"}))
-
-	mountVer := ""
-	out := toolOutput("umount", "--version")
-	if v := firstGroup(out, reBusyBox); v != "" {
-		mountVer = "BusyBox " + v
-	} else if v := firstGroup(out, reUtilLinux); v != "" {
-		mountVer = "util-linux " + v
-	} else if v := firstGroup(toolOutput("mount", "--version"), reUtilLinux); v != "" {
-		mountVer = "util-linux " + v
-	}
-	if mountVer == "" {
-		mountVer = "mount/umount"
-	}
-	rows = append(rows, toolInfoRow(mountVer, "", []string{"mount", "umount"}))
-
-	ddOut := toolOutput("dd", "--version")
-	ddVer := ""
-	if v := firstGroup(ddOut, reBusyBox); v != "" {
-		ddVer = "BusyBox " + v
-	} else if v := firstGroup(ddOut, reCoreutils); v != "" {
-		ddVer = "coreutils " + v
-	}
-	if ddVer == "" {
-		ddVer = "dd/sync"
-	}
-	rows = append(rows, toolInfoRow(ddVer, "", []string{"dd", "sync"}))
-
-	zstdVer := firstGroup(toolOutput("zstd", "--version"), reVersion)
-	rows = append(rows, toolInfoRow("zstd", zstdVer, []string{"zstd"}))
-
-	partedVer := firstGroup(toolOutput("partprobe", "--version"), regexp.MustCompile(`parted\)\s+([0-9][^\s]*)`))
-	rows = append(rows, toolInfoRow("parted", partedVer, []string{"partprobe"}))
-
-	e2Ver := firstGroup(toolOutput("e2fsck", "-V"), regexp.MustCompile(`e2fsck\s+([0-9][^\s]*)`))
-	rows = append(rows, toolInfoRow("e2fsprogs", e2Ver, []string{"e2fsck", "resize2fs"}))
-
-	ntfsVer := ""
-	if toolExists("ntfsresize") {
-		ntfsVer = firstGroup(toolOutput("ntfsresize", "--version"), reVersion)
-	}
-	rows = append(rows, toolInfoRow("ntfs-3g", ntfsVer, []string{"ntfsresize"}))
-
-	xfsVer := ""
-	if toolExists("xfs_growfs") {
-		xfsVer = firstGroup(toolOutput("xfs_growfs", "-V"), regexp.MustCompile(`version\s+([0-9][^\s]*)`))
-	}
-	rows = append(rows, toolInfoRow("xfsprogs", xfsVer, []string{"xfs_growfs"}))
-
-	btrfsVer := firstGroup(toolOutput("btrfs", "--version"), regexp.MustCompile(`v([0-9][^\s-]*)`))
-	rows = append(rows, toolInfoRow("btrfs-progs", btrfsVer, []string{"btrfs"}))
-
-	// partclone 系列：列出已安装的文件系统后端与通用 restore 工具。
-	var pcNames, pcTools []string
-	for _, fs := range []string{"ext4", "fat", "ntfs", "xfs", "btrfs", "exfat", "f2fs", "reiserfs", "hfsplus", "ufs"} {
-		bin := "partclone." + fs
-		if toolExists(bin) {
-			pcTools = append(pcTools, bin)
-			pcNames = append(pcNames, fs)
-		}
-	}
-	if toolExists("partclone.restore") {
-		pcTools = append(pcTools, "partclone.restore")
-		pcNames = append(pcNames, "restore")
-	}
-	if len(pcTools) == 0 {
-		rows = append(rows, infoRow{text: "partclone  未安装（不支持的分区将使用 raw/dd 备份）", px: fontSmall, col: colMuted, h: 16})
-	} else {
-		pcVer := ""
-		out := toolOutput(pcTools[0], "--version")
-		if v := firstGroup(out, regexp.MustCompile(`Partclone\s*:\s*v?([0-9][^\s(]*)`)); v != "" {
-			pcVer = "partclone " + v
-		} else {
-			pcVer = "partclone"
-		}
-		rows = append(rows, infoRow{text: pcVer + " · " + strings.Join(pcNames, "/"), px: fontSmall, col: colText, h: 16})
-	}
-	return rows
-}
-
 func buildInfoRows() []infoRow {
 	date, commit := buildMetadata()
-	rows := []infoRow{
+	return []infoRow{
 		{text: "dimg磁盘工具", px: fontTitle, col: colText, h: 28},
 		{text: "轻量级整盘备份 / 恢复 / 镜像分区扩容工具", px: fontSmall, col: colMuted, h: 18},
 		{divider: true, h: 10},
@@ -246,14 +91,9 @@ func buildInfoRows() []infoRow {
 		{text: "构建信息", px: fontSmall, col: colMuted, h: 16, gap: 6},
 		{text: "构建时间  " + date, px: fontSmall, col: colText, h: 16},
 		{text: "Git 提交  " + commit + "  ·  " + runtime.GOOS + "/" + runtime.GOARCH, px: fontSmall, col: colText, h: 16},
-		{text: "命令行工具", px: fontSmall, col: colMuted, h: 16, gap: 6},
+		{text: "许可协议", px: fontSmall, col: colMuted, h: 16, gap: 6},
+		{text: licenseTitle, px: fontBody, col: colText, h: 22},
 	}
-	rows = append(rows, buildToolRows()...)
-	rows = append(rows,
-		infoRow{text: "许可协议", px: fontSmall, col: colMuted, h: 16, gap: 6},
-		infoRow{text: licenseTitle, px: fontBody, col: colText, h: 22},
-	)
-	return rows
 }
 
 var (
