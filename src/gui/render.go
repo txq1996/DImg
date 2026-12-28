@@ -22,6 +22,13 @@ const (
 	browseH = 700
 )
 
+// 全局只用三档字号：小字（辅助信息）、正文（控件与内容）、标题。
+const (
+	fontSmall = 12
+	fontBody  = 14
+	fontTitle = 18
+)
+
 // 深色主题配色
 var (
 	colBg       = color.RGBA{0x1e, 0x1f, 0x22, 255}
@@ -155,7 +162,7 @@ func initFonts() error {
 		return fmt.Errorf("选择字体失败: %v", err)
 	}
 	gFaces = map[int]font.Face{}
-	for _, sz := range []int{12, 13, 14, 15, 16, 17, 18, 22} {
+	for _, sz := range []int{fontSmall, fontBody, fontTitle} {
 		fc, err := opentype.NewFace(f, &opentype.FaceOptions{
 			Size: float64(sz), DPI: 72, Hinting: font.HintingFull,
 		})
@@ -171,7 +178,7 @@ func face(px int) font.Face {
 	if f, ok := gFaces[px]; ok {
 		return f
 	}
-	return gFaces[15]
+	return gFaces[fontBody]
 }
 
 func tw(px int, s string) int {
@@ -351,8 +358,8 @@ func drawButton(c *canvas, r rect, label string, style int, disabled bool) {
 		fg = colMuted
 	}
 	c.rrect(r.x, r.y, r.w, r.h, 6, bg)
-	w := tw(15, label)
-	c.text(15, r.x+(r.w-w)/2, vtop(15, r.y, r.h), fg, label)
+	w := tw(fontBody, label)
+	c.text(fontBody, r.x+(r.w-w)/2, vtop(fontBody, r.y, r.h), fg, label)
 }
 
 func drawEntry(c *canvas, r rect, e *entry, focused bool, placeholder string, px int) {
@@ -454,18 +461,18 @@ func (a *App) drawTabs(c *canvas) {
 	c.fill(0, 36, a.winW, 1, colBorder)
 	for _, t := range tabs {
 		if a.tab == t.idx {
-			w := tw(14, t.label)
-			c.text(14, t.r.x+(t.r.w-w)/2, vtop(14, t.r.y, t.r.h-2), colText, t.label)
+			w := tw(fontBody, t.label)
+			c.text(fontBody, t.r.x+(t.r.w-w)/2, vtop(fontBody, t.r.y, t.r.h-2), colText, t.label)
 			c.fill(t.r.x+8, 34, t.r.w-16, 2, colAccent)
 		} else {
-			w := tw(13, t.label)
-			c.text(13, t.r.x+(t.r.w-w)/2, vtop(13, t.r.y, t.r.h-2), colMuted, t.label)
+			w := tw(fontBody, t.label)
+			c.text(fontBody, t.r.x+(t.r.w-w)/2, vtop(fontBody, t.r.y, t.r.h-2), colMuted, t.label)
 		}
 	}
 }
 
 func (a *App) drawDiskSelect(c *canvas, label string) {
-	c.text(15, 32, vtop(15, rSelect.y, rSelect.h), colText, label)
+	c.text(fontBody, 32, vtop(fontBody, rSelect.y, rSelect.h), colText, label)
 	selBorder := colBorder
 	if a.ddOpen {
 		selBorder = colAccent
@@ -477,8 +484,8 @@ func (a *App) drawDiskSelect(c *canvas, label string) {
 		selText = a.diskOptions[a.selectedDisk]
 		selCol = colText
 	}
-	c.text(15, rSelect.x+10, vtop(15, rSelect.y, rSelect.h), selCol,
-		fitText(15, selText, rSelect.w-36))
+	c.text(fontBody, rSelect.x+10, vtop(fontBody, rSelect.y, rSelect.h), selCol,
+		fitText(fontBody, selText, rSelect.w-36))
 	drawTriangleDown(c, rSelect.x+rSelect.w-16, rSelect.y+rSelect.h/2, colMuted)
 	drawButton(c, rRefresh, "刷新", btnSecondary, a.running)
 }
@@ -505,12 +512,12 @@ func (a *App) drawDiskDropdown(c *canvas) {
 		if i == a.selectedDisk {
 			c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
 		}
-		c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
-			fitText(14, a.diskOptions[i], listR.w-20))
+		c.text(fontBody, listR.x+10, vtop(fontBody, iy, itemH), colText,
+			fitText(fontBody, a.diskOptions[i], listR.w-20))
 	}
 	if len(a.diskOptions) == 0 {
 		iy := listR.y + 2
-		c.text(14, listR.x+10, vtop(14, iy, itemH), colMuted, "（未检测到磁盘）")
+		c.text(fontBody, listR.x+10, vtop(fontBody, iy, itemH), colMuted, "（未检测到磁盘）")
 	}
 }
 
@@ -532,7 +539,7 @@ func drawCheckboxRow(c *canvas, r rect, checked bool, label string, enabled bool
 			c.fill(cb.x+8+i, cb.y+12-i, 2, 2, colWhite)
 		}
 	}
-	c.text(14, cb.x+28, vtop(14, r.y, r.h), fg, label)
+	c.text(fontBody, cb.x+28, vtop(fontBody, r.y, r.h), fg, label)
 }
 
 // drawFooter 在底部按钮区左侧绘制提示/通知（最多两行）。
@@ -554,15 +561,15 @@ func (a *App) drawFooter(c *canvas, rightX int) {
 	if msg == "" {
 		return
 	}
-	lines := wrapText(12, msg, maxW)
+	lines := wrapText(fontSmall, msg, maxW)
 	if len(lines) > 2 {
 		lines = lines[:2]
-		lines[1] = fitText(12, lines[1]+"…", maxW)
+		lines[1] = fitText(fontSmall, lines[1]+"…", maxW)
 	}
 	bottomY := a.winH - 16 - 38
 	y := bottomY + (38-len(lines)*15)/2
 	for _, ln := range lines {
-		c.text(12, x, y, col, ln)
+		c.text(fontSmall, x, y, col, ln)
 		y += 15
 	}
 }
@@ -592,15 +599,15 @@ func (a *App) drawEditFooter(c *canvas, rightX int) {
 	if msg == "" {
 		return
 	}
-	lines := wrapText(12, msg, maxW)
+	lines := wrapText(fontSmall, msg, maxW)
 	if len(lines) > 2 {
 		lines = lines[:2]
-		lines[1] = fitText(12, lines[1]+"…", maxW)
+		lines[1] = fitText(fontSmall, lines[1]+"…", maxW)
 	}
 	bottomY := a.winH - 16 - 38
 	y := bottomY + (38-len(lines)*15)/2
 	for _, ln := range lines {
-		c.text(12, x, y, col, ln)
+		c.text(fontSmall, x, y, col, ln)
 		y += 15
 	}
 }
@@ -608,15 +615,15 @@ func (a *App) drawEditFooter(c *canvas, rightX int) {
 func (a *App) renderBackupTab(c *canvas) {
 	a.drawDiskSelect(c, "源磁盘")
 
-	c.text(15, 32, vtop(15, rPath.y, rPath.h), colText, "输出镜像")
-	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", 15)
+	c.text(fontBody, 32, vtop(fontBody, rPath.y, rPath.h), colText, "输出镜像")
+	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", fontBody)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
 	// 高级选项：默认不勾选；勾选后隐藏该复选框，只显示自动扩容设置
 	if !a.advBackup {
 		drawCheckboxRow(c, rAdvBackup, false, "高级选项", !a.running)
 	} else {
-		c.text(15, 32, vtop(15, rElastic.y, rElastic.h), colText, "自动扩容")
+		c.text(fontBody, 32, vtop(fontBody, rElastic.y, rElastic.h), colText, "自动扩容")
 		eb := colBorder
 		if a.ddElasticOpen {
 			eb = colAccent
@@ -634,8 +641,8 @@ func (a *App) renderBackupTab(c *canvas) {
 				eCol = colText
 			}
 		}
-		c.text(15, rElastic.x+10, vtop(15, rElastic.y, rElastic.h), eCol,
-			fitText(15, eText, rElastic.w-36))
+		c.text(fontBody, rElastic.x+10, vtop(fontBody, rElastic.y, rElastic.h), eCol,
+			fitText(fontBody, eText, rElastic.w-36))
 		drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
 	}
 
@@ -666,16 +673,16 @@ func (a *App) drawElasticDropdown(c *canvas) {
 		if i == a.elasticSel {
 			c.rrect(listR.x+2, iy, listR.w-4, itemH, 4, colPanelHi)
 		}
-		c.text(14, listR.x+10, vtop(14, iy, itemH), colText,
-			fitText(14, opts[i], listR.w-20))
+		c.text(fontBody, listR.x+10, vtop(fontBody, iy, itemH), colText,
+			fitText(fontBody, opts[i], listR.w-20))
 	}
 }
 
 func (a *App) renderRestoreTab(c *canvas) {
 	a.drawDiskSelect(c, "目标磁盘")
 
-	c.text(15, 32, vtop(15, rPath.y, rPath.h), colText, "输入镜像")
-	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
+	c.text(fontBody, 32, vtop(fontBody, rPath.y, rPath.h), colText, "输入镜像")
+	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", fontBody)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
 	// 高级选项：默认不勾选；勾选后隐藏该复选框，只显示自动扩容设置
@@ -708,12 +715,12 @@ func (a *App) renderBrowse() {
 		return
 	}
 	c := newCanvas(browseW, browseH, colBg)
-	drawEntry(c, rBPath, &b.pathE, a.focusField == 2, "路径（可输入或粘贴，回车跳转）", 14)
-	drawEntry(c, rBName, &b.nameE, a.focusField == 3, "文件名，例如 sda.dimg", 14)
+	drawEntry(c, rBPath, &b.pathE, a.focusField == 2, "路径（可输入或粘贴，回车跳转）", fontBody)
+	drawEntry(c, rBName, &b.nameE, a.focusField == 3, "文件名，例如 sda.dimg", fontBody)
 	drawButton(c, rBCancel, "取消", btnSecondary, false)
 	drawButton(c, rBOK, "确定", btnPrimary, false)
 	if b.errMsg != "" {
-		c.text(13, 24, 66, colErr, fitText(13, b.errMsg, browseW-48))
+		c.text(fontBody, 24, 66, colErr, fitText(fontBody, b.errMsg, browseW-48))
 	}
 	list := browseListRect(b.errMsg)
 	c.rbox(list.x, list.y, list.w, list.h, 6, colInput, colBorder)
@@ -760,8 +767,8 @@ func (a *App) renderBrowse() {
 			label = e.name + "    (" + fmtSize(uint64(e.size)) + ")"
 			tx = list.x + 30
 		}
-		c.text(14, tx, vtop(14, rowY, rowH), colText,
-			fitText(14, label, list.x+list.w-tx-10))
+		c.text(fontBody, tx, vtop(fontBody, rowY, rowH), colText,
+			fitText(fontBody, label, list.x+list.w-tx-10))
 	}
 	if len(b.entries) > visible {
 		trackX := list.x + list.w - 10

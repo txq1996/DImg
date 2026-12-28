@@ -342,8 +342,8 @@ func (a *App) editorSave() {
 
 func (a *App) renderEditTab(c *canvas) {
 	W := a.winW
-	c.text(14, 32, vtop(14, rEditPath.y, rEditPath.h), colText, "镜像路径")
-	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "镜像路径（.dimg）", 14)
+	c.text(fontBody, 32, vtop(fontBody, rEditPath.y, rEditPath.h), colText, "镜像路径")
+	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "镜像路径（.dimg）", fontBody)
 	drawButton(c, rEditBrowse, "浏览...", btnSecondary, a.running)
 	drawButton(c, rEditLoad, "加载", btnSecondary, a.running)
 
@@ -355,10 +355,10 @@ func (a *App) renderEditTab(c *canvas) {
 	if a.editHeader != nil {
 		h := a.editHeader
 		info := fmt.Sprintf("%s · %s · %d 个分区", h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions))
-		c.text(12, 32, edInfoY, colMuted, fitText(12, info, W-56))
-		c.text(12, 32, edColHdrY, colMuted, "分区")
-		c.text(12, growX, edColHdrY, colMuted, "扩容大小")
-		c.text(12, elasticX, edColHdrY, colMuted, "自动扩容")
+		c.text(fontSmall, 32, edInfoY, colMuted, fitText(fontSmall, info, W-56))
+		c.text(fontSmall, 32, edColHdrY, colMuted, "分区")
+		c.text(fontSmall, growX, edColHdrY, colMuted, "扩容大小")
+		c.text(fontSmall, elasticX, edColHdrY, colMuted, "自动扩容")
 
 		visible := a.editRowsVisible()
 		n := len(h.Partitions)
@@ -385,18 +385,18 @@ func (a *App) renderEditTab(c *canvas) {
 				fs = "未知"
 			}
 			label := fmt.Sprintf("%s  %s  %s", p.Path, fs, fmtSize(p.Size))
-			c.text(13, 36, vtop(13, rowY, edRowH), colText, fitText(13, label, growX-48))
+			c.text(fontBody, 36, vtop(fontBody, rowY, edRowH), colText, fitText(fontBody, label, growX-48))
 
 			growR := a.editRowGrowRect(rowY)
 			if a.editGrowEligible[idx] && idx != a.editElasticIdx {
-				drawEntry(c, growR, &a.editEntries[idx], a.editFocusIdx == idx, "+20G", 13)
+				drawEntry(c, growR, &a.editEntries[idx], a.editFocusIdx == idx, "+20G", fontBody)
 			} else {
 				c.rbox(growR.x, growR.y, growR.w, growR.h, 6, colDisabled, colBorder)
 				txt := "不支持"
 				if a.editGrowEligible[idx] && idx == a.editElasticIdx {
 					txt = "—"
 				}
-				c.text(12, growR.x+10, vtop(12, growR.y, growR.h), colMuted, fitText(12, txt, growR.w-20))
+				c.text(fontSmall, growR.x+10, vtop(fontSmall, growR.y, growR.h), colMuted, fitText(fontSmall, txt, growR.w-20))
 			}
 
 			er := a.editRowElasticRect(rowY)
@@ -415,7 +415,7 @@ func (a *App) renderEditTab(c *canvas) {
 			if !a.editElasticEligible[idx] {
 				ecol = colMuted
 			}
-			c.text(13, cb.x+26, vtop(13, rowY, edRowH), ecol, "自动扩容")
+			c.text(fontBody, cb.x+26, vtop(fontBody, rowY, edRowH), ecol, "自动扩容")
 		}
 		if n > visible {
 			trackX := W - 18

@@ -88,9 +88,9 @@ func (a *App) renderStopWarning(c *canvas) {
 	cont, stop, box := a.stopDialogRects()
 	c.blend(0, 0, a.winW, a.winH, colBg, 170)
 	c.rbox(box.x, box.y, box.w, box.h, 8, colPanel, colBorder)
-	c.text(17, box.x+24, box.y+20, colErr, "警告")
-	c.text(14, box.x+24, box.y+56, colText, "确定要停止当前操作吗？")
-	c.text(13, box.x+24, box.y+84, colMuted, fitText(13, "停止可能导致镜像不完整或目标磁盘数据不完整。", box.w-48))
+	c.text(fontTitle, box.x+24, box.y+20, colErr, "警告")
+	c.text(fontBody, box.x+24, box.y+56, colText, "确定要停止当前操作吗？")
+	c.text(fontSmall, box.x+24, box.y+84, colMuted, fitText(fontSmall, "停止可能导致镜像不完整或目标磁盘数据不完整。", box.w-48))
 	drawButton(c, cont, "继续运行", btnSecondary, false)
 	drawButton(c, stop, "停止", btnDanger, false)
 }
@@ -109,8 +109,8 @@ func (a *App) renderFlowProgress(c *canvas) {
 	W, H := a.winW, a.winH
 	x := 28
 	y := 52
-	c.text(16, x, y, colText, fitText(16, f.title, W-56))
-	y += 26
+	c.text(fontTitle, x, y, colText, fitText(fontTitle, f.title, W-2*x))
+	y += 28
 	elapsed := time.Since(f.start).Round(time.Second)
 	info := fmt.Sprintf("总用时 %s    总进度 %.0f%%    读取 %s/s    写入 %s/s",
 		formatClock(elapsed), a.prog.overall, fmtSize(uint64(a.prog.readSpeed)), fmtSize(uint64(a.prog.writeSpeed)))
@@ -119,9 +119,9 @@ func (a *App) renderFlowProgress(c *canvas) {
 			info += "    镜像大小 " + fmtSize(sz)
 		}
 	}
-	c.text(12, x, y, colMuted, fitText(12, info, W-56))
+	c.text(fontSmall, x, y, colMuted, fitText(fontSmall, info, W-2*x))
 
-	stageTop := y + 22
+	stageTop := y + 24
 	bottomY := H - 16 - 38
 	stageBottom := bottomY - 10
 	avail := stageBottom - stageTop
@@ -130,29 +130,52 @@ func (a *App) renderFlowProgress(c *canvas) {
 	}
 	stages := a.prog.stages
 	n := len(stages)
-	rowH := 30
-	if n > 0 && n*rowH > avail {
-		rowH = avail / n
+
+	// 行高随可用高度自适应，阶段较少时拉伸并垂直居中，避免页面显得太空。
+	rowH := 64
+	if n > 0 {
+		if fit := avail / n; fit < rowH {
+			rowH = fit
+		}
 		if rowH < 20 {
 			rowH = 20
 		}
 	}
-	nameW := (W - 56) * 34 / 100
-	barW := (W - 56) * 20 / 100
+	blockH := n * rowH
+	if blockH < avail {
+		stageTop += (avail - blockH) / 2
+	}
+
+	// 进度条占满分区名与右侧百分比/用时之间的剩余宽度。
+	nameW := (W - 2*x) * 34 / 100
+	right := W - 24
+	elapsedW := tw(fontSmall, "00:00")
+	pctW := tw(fontSmall, "进行中")
+	elapsedX := right - elapsedW
+	pctX := elapsedX - 16 - pctW
 	barX := x + nameW + 12
-	pctX := barX + barW + 10
-	elapsedX := W - 24 - 56
+	barW := pctX - 12 - barX
+	if barW < 40 {
+		barW = 40
+	}
+
 	for i, st := range stages {
 		ry := stageTop + i*rowH
-		top := ry + (rowH-16)/2
 		nameCol := colText
 		if st.status == stageWait {
 			nameCol = colMuted
 		}
-		c.text(12, x, top, nameCol, fitText(12, st.name, nameW))
+		c.text(fontBody, x, vtop(fontBody, ry, rowH), nameCol, fitText(fontBody, st.name, nameW))
 
-		bar := rect{barX, ry + (rowH-8)/2, barW, 8}
-		c.rbox(bar.x, bar.y, bar.w, bar.h, 4, colInput, colBorder)
+		barH := 10
+		if rowH >= 48 {
+			barH = 14
+		} else if rowH < 32 {
+			barH = 8
+		}
+		rad := barH / 2
+		bar := rect{barX, ry + (rowH-barH)/2, barW, barH}
+		c.rbox(bar.x, bar.y, bar.w, bar.h, rad, colInput, colBorder)
 		fr := st.frac
 		if st.status == stageDone || st.status == stageFail {
 			fr = 1
@@ -170,7 +193,7 @@ func (a *App) renderFlowProgress(c *canvas) {
 			} else if st.status == stageFail {
 				fillCol = colDanger
 			}
-			c.rrect(bar.x+1, bar.y+1, pw, bar.h-2, 3, fillCol)
+			c.rrect(bar.x+1, bar.y+1, pw, bar.h-2, rad-1, fillCol)
 		}
 		pctText := ""
 		switch st.status {
@@ -187,16 +210,17 @@ func (a *App) renderFlowProgress(c *canvas) {
 		case stageFail:
 			pctText = "失败"
 		}
-		c.text(11, pctX, top, colMuted, pctText)
+		textTop := vtop(fontSmall, ry, rowH)
+		c.text(fontSmall, pctX+pctW-tw(fontSmall, pctText), textTop, colMuted, pctText)
 		el := st.elapsed
 		if st.status == stageRunning && !st.start.IsZero() {
 			el = time.Since(st.start)
 		}
+		timeText := formatClock(el)
 		if st.status == stageWait {
-			c.text(11, elapsedX, top, colMuted, "--:--")
-		} else {
-			c.text(11, elapsedX, top, colMuted, formatClock(el))
+			timeText = "--:--"
 		}
+		c.text(fontSmall, elapsedX+elapsedW-tw(fontSmall, timeText), textTop, colMuted, timeText)
 	}
 }
 
@@ -217,18 +241,18 @@ func (a *App) renderFlow(c *canvas) {
 		if f.phase == flowError || (f.phase == flowDone && f.resultErr) {
 			titleCol = colErr
 		}
-		c.text(18, x, y, titleCol, fitText(18, f.title, maxW))
+		c.text(fontTitle, x, y, titleCol, fitText(fontTitle, f.title, maxW))
 		y += 40
 		if f.phase == flowConfirm {
 			for _, raw := range f.lines {
-				for _, ln := range wrapText(14, raw, maxW) {
-					c.text(14, x, y, colText, ln)
+				for _, ln := range wrapText(fontBody, raw, maxW) {
+					c.text(fontBody, x, y, colText, ln)
 					y += 24
 				}
 			}
 		} else {
-			for _, ln := range wrapText(14, f.resultMsg, maxW) {
-				c.text(14, x, y, colText, ln)
+			for _, ln := range wrapText(fontBody, f.resultMsg, maxW) {
+				c.text(fontBody, x, y, colText, ln)
 				y += 24
 			}
 		}
