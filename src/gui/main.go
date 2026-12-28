@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -77,7 +78,7 @@ type App struct {
 	selectedDisk  int
 	ddOpen        bool
 	ddElasticOpen bool
-	elasticSel    int // 0 不设置；>0 为当前磁盘 Children 的序号（1-based）
+	elasticSel    int // 0 不设置；>0 为可扩容候选分区序号（1-based，按容量从大到小）
 
 	pathE      entry
 	focusField int // 0 无 1 主窗口镜像路径 2 文件选择窗路径 3 文件选择窗文件名
@@ -483,10 +484,11 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		if x >= listR.x && x < listR.x+listR.w && y >= listR.y+2 && y < listR.y+listR.h {
 			idx := (y - (listR.y + 2)) / itemH
 			if idx >= 0 && idx < len(a.diskOptions) && listR.y+2+idx*itemH+itemH <= listR.y+listR.h {
-				if a.selectedDisk != idx {
-					a.elasticSel = 0
-				}
+				changed := a.selectedDisk != idx
 				a.selectedDisk = idx
+				if changed {
+					a.elasticSel = a.defaultElasticSel()
+				}
 				a.ddOpen = false
 				a.ddElasticOpen = false
 				a.updateHint()
@@ -527,7 +529,7 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 				return
 			}
 			a.advBackup = true
-			a.elasticSel = 0
+			a.elasticSel = a.defaultElasticSel()
 			a.ddElasticOpen = false
 			a.ddOpen = false
 			a.layoutMain()
@@ -836,25 +838,68 @@ func (a *App) loadDisks() error {
 	}
 	a.ddOpen = false
 	a.ddElasticOpen = false
-	if a.selectedDisk < 0 || a.selectedDisk >= len(a.disks) || a.elasticSel > len(a.disks[a.selectedDisk].Children) {
+	if a.selectedDisk < 0 || a.selectedDisk >= len(a.disks) {
 		a.elasticSel = 0
+	} else if n := len(a.elasticCandidates()) + 1; a.elasticSel < 0 || a.elasticSel >= n {
+		a.elasticSel = a.defaultElasticSel()
 	}
 	a.updateHint()
 	return nil
 }
 
-func (a *App) elasticOptions() []string {
-	opts := []string{"不设置（不自动扩容）"}
+// elasticCandidates 返回备份时可设为自动扩容分区的候选（文件系统支持扩容），按容量从大到小排序。
+func (a *App) elasticCandidates() []partitionInfo {
 	d, ok := a.currentDisk()
 	if !ok {
-		return opts
+		return nil
 	}
+	var out []partitionInfo
 	for _, p := range d.Children {
+		if guiExpandableFS(p.FSType) {
+			out = append(out, p)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Size != out[j].Size {
+			return out[i].Size > out[j].Size
+		}
+		return out[i].PartN < out[j].PartN
+	})
+	return out
+}
+
+// defaultElasticSel 返回默认推荐项：容量最大的可扩容分区；没有可选分区时为“不设置”。
+func (a *App) defaultElasticSel() int {
+	if len(a.elasticCandidates()) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) selectedElasticPart() (partitionInfo, bool) {
+	if a.elasticSel <= 0 {
+		return partitionInfo{}, false
+	}
+	cands := a.elasticCandidates()
+	idx := a.elasticSel - 1
+	if idx < 0 || idx >= len(cands) {
+		return partitionInfo{}, false
+	}
+	return cands[idx], true
+}
+
+func (a *App) elasticOptions() []string {
+	opts := []string{"不设置（不自动扩容）"}
+	for i, p := range a.elasticCandidates() {
 		fs := p.FSType
 		if fs == "" {
 			fs = "未知"
 		}
-		opts = append(opts, fmt.Sprintf("%s  (%s, %s)", p.Path, fs, fmtSize(p.Size)))
+		label := fmt.Sprintf("%s  (%s, %s)", p.Path, fs, fmtSize(p.Size))
+		if i == 0 {
+			label += "（推荐）"
+		}
+		opts = append(opts, label)
 	}
 	return opts
 }
@@ -1208,14 +1253,15 @@ func (a *App) onBackup() {
 
 	elasticN := 0
 	elasticDesc := "不设置"
-	if a.advBackup && a.elasticSel > 0 && a.elasticSel <= len(d.Children) {
-		ep := d.Children[a.elasticSel-1]
-		elasticN = ep.PartN
-		fs := ep.FSType
-		if fs == "" {
-			fs = "未知"
+	if a.advBackup {
+		if ep, ok := a.selectedElasticPart(); ok {
+			elasticN = ep.PartN
+			fs := ep.FSType
+			if fs == "" {
+				fs = "未知"
+			}
+			elasticDesc = fmt.Sprintf("%s (%s)", ep.Path, fs)
 		}
-		elasticDesc = fmt.Sprintf("%s (%s)", ep.Path, fs)
 	}
 	lines := []string{
 		fmt.Sprintf("源磁盘: %s（%s，%d 个分区）", d.Path, fmtSize(d.Size), len(d.Children)),
