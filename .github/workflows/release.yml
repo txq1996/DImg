@@ -57,7 +57,7 @@ jobs:
             work="/tmp/dimg-build-$pkg_arch"
             rootfs="$work/rootfs"
             stage="$work/stage"
-            rm -rf "$work"
+            sudo rm -rf "$work"
             mkdir -p "$work/out" "$rootfs" "$stage"
 
             echo "==> [$pkg_arch] download alpine minirootfs ($alpine_arch)"
@@ -98,13 +98,17 @@ jobs:
             sudo umount "$rootfs/dev" || true
             sudo umount "$rootfs/proc" || true
 
-            # chroot 内的 /root/out 对应宿主机的 $rootfs/root/out
-            cp "$rootfs/root/out/dimg" "$rootfs/root/out/dimg-gui" "$stage/"
+            # chroot 内的 /root/out 对应宿主机的 $rootfs/root/out；
+            # rootfs 的 /root 权限为 0700 且属主是 root，普通用户无法读取，
+            # 所以用 sudo 取出并改回 runner 用户所有（后续 tar 才能正常读取）。
+            sudo install -m 0755 "$rootfs/root/out/dimg" "$stage/dimg"
+            sudo install -m 0755 "$rootfs/root/out/dimg-gui" "$stage/dimg-gui"
+            sudo chown "$(id -u):$(id -g)" "$stage/dimg" "$stage/dimg-gui"
             cp LICENSE "$stage/"
             # 固定包内结构：根目录下 dimg / dimg-gui / LICENSE；用 gzip -9 尽量减小发布包体积
             tar -C "$stage" -cf - dimg dimg-gui LICENSE | gzip -9 > "dist/dimg-linux-$pkg_arch.tar.gz"
             ls -lh "$stage" "dist/dimg-linux-$pkg_arch.tar.gz"
-            rm -rf "$work"
+            sudo rm -rf "$work"
           }
 
           build_arch amd64 x86_64
