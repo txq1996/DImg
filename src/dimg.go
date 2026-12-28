@@ -1525,7 +1525,8 @@ func editImage(image string, elasticChanged bool, elasticArg string, growSpecs [
 		if err != nil {
 			return err
 		}
-		if p.Payload != "part" {
+		// swap 无需保留内容，即使以 raw/dd 备份也可通过 mkswap 重建并扩容
+		if p.Payload != "part" && p.FSType != "swap" {
 			if p.Payload == "raw" {
 				return fmt.Errorf("分区 %s 是 dd/raw 方式备份的，不支持调整大小", p.Path)
 			}

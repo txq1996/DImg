@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
@@ -39,6 +38,9 @@ var (
 	colDisabled = color.RGBA{0x2a, 0x2c, 0x30, 255}
 	colErr      = color.RGBA{0xf8, 0x71, 0x71, 255}
 	colWhite    = color.RGBA{0xff, 0xff, 0xff, 255}
+	colSurface  = color.RGBA{0x23, 0x25, 0x2a, 255}
+	colTabBg    = color.RGBA{0x1a, 0x1c, 0x1f, 255}
+	colOk       = color.RGBA{0x4a, 0xde, 0x80, 255}
 )
 
 const (
@@ -417,8 +419,16 @@ func (a *App) renderMain() {
 	if a.winMain == 0 {
 		return
 	}
-	c := newCanvas(mainW, mainH, colBg)
+	W, H := a.winW, a.winH
+	c := newCanvas(W, H, colBg)
+	// 标签页内容面板
+	c.rbox(12, 48, W-24, H-60, 10, colSurface, colBorder)
 	a.drawTabs(c)
+	if a.flow != nil {
+		a.renderFlow(c)
+		a.present(a.winMain, a.pixMain, a.gcMain, c)
+		return
+	}
 	switch a.tab {
 	case 0:
 		a.renderBackupTab(c)
@@ -426,9 +436,6 @@ func (a *App) renderMain() {
 		a.renderRestoreTab(c)
 	case 2:
 		a.renderEditTab(c)
-	}
-	if a.modal != nil {
-		a.drawModal(c)
 	}
 	a.present(a.winMain, a.pixMain, a.gcMain, c)
 }
@@ -444,23 +451,24 @@ func (a *App) drawTabs(c *canvas) {
 		{rTabEdit, "修改镜像元数据", 2},
 	}
 	for _, t := range tabs {
-		bg := colPanel
-		fg := colMuted
-		border := colBorder
 		if a.tab == t.idx {
-			bg = colPanelHi
-			fg = colText
-			border = colAccent
+			// 激活标签：更高、与内容面板融为一体，顶部/侧边强调
+			c.rbox(t.r.x, 10, t.r.w, 42, 9, colSurface, colAccent)
+			c.fill(t.r.x+2, 44, t.r.w-4, 8, colSurface)
+			c.fill(t.r.x+10, 10, t.r.w-20, 3, colAccent)
+			w := tw(15, t.label)
+			c.text(15, t.r.x+(t.r.w-w)/2, vtop(15, 10, 38), colText, t.label)
+		} else {
+			// 未激活标签：下沉、略暗，与面板之间保留分隔线
+			c.rbox(t.r.x+4, 17, t.r.w-8, 31, 7, colTabBg, colBorder)
+			w := tw(14, t.label)
+			c.text(14, t.r.x+4+(t.r.w-8-w)/2, vtop(14, 17, 31), colMuted, t.label)
 		}
-		c.rbox(t.r.x, t.r.y, t.r.w, t.r.h, 8, bg, border)
-		w := tw(15, t.label)
-		c.text(15, t.r.x+(t.r.w-w)/2, vtop(15, t.r.y, t.r.h), fg, t.label)
 	}
-	c.fill(0, 66, mainW, 1, colBorder)
 }
 
 func (a *App) drawDiskSelect(c *canvas, label string) {
-	c.text(15, 24, vtop(15, rSelect.y, rSelect.h), colText, label)
+	c.text(15, 36, vtop(15, rSelect.y, rSelect.h), colText, label)
 	selBorder := colBorder
 	if a.ddOpen {
 		selBorder = colAccent
@@ -488,8 +496,8 @@ func (a *App) drawDiskDropdown(c *canvas) {
 		n = 1
 	}
 	listR := rect{rSelect.x, rSelect.y + rSelect.h + 2, rSelect.w, n*itemH + 4}
-	if listR.y+listR.h > mainH-76 {
-		listR.h = mainH - 76 - listR.y
+	if listR.y+listR.h > a.winH-76 {
+		listR.h = a.winH - 76 - listR.y
 	}
 	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
 	for i := 0; i < len(a.diskOptions); i++ {
@@ -509,15 +517,38 @@ func (a *App) drawDiskDropdown(c *canvas) {
 	}
 }
 
+// drawHintOrNotice 在表单下方绘制提示或内联错误/通知信息（不弹窗）。
+func (a *App) drawHintOrNotice(c *canvas) {
+	W := a.winW
+	if a.notice != "" {
+		col := colText
+		if a.noticeErr {
+			col = colErr
+		} else {
+			col = colAccent
+		}
+		y := noticeY
+		for i, ln := range wrapText(14, a.notice, W-72) {
+			if i >= 6 {
+				break
+			}
+			c.text(14, 36, y, col, ln)
+			y += 22
+		}
+		return
+	}
+	c.text(14, 36, noticeY, colMuted, fitText(14, a.hint, W-72))
+}
+
 func (a *App) renderBackupTab(c *canvas) {
 	a.drawDiskSelect(c, "源磁盘")
 
-	c.text(15, 24, vtop(15, rPath.y, rPath.h), colText, "输出镜像")
+	c.text(15, 36, vtop(15, rPath.y, rPath.h), colText, "输出镜像")
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg（保存位置）", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
 	// 弹性分区
-	c.text(15, 24, vtop(15, rElastic.y, rElastic.h), colText, "弹性分区")
+	c.text(15, 36, vtop(15, rElastic.y, rElastic.h), colText, "弹性分区")
 	eb := colBorder
 	if a.ddElasticOpen {
 		eb = colAccent
@@ -539,9 +570,9 @@ func (a *App) renderBackupTab(c *canvas) {
 		fitText(15, eText, rElastic.w-36))
 	drawTriangleDown(c, rElastic.x+rElastic.w-16, rElastic.y+rElastic.h/2, colMuted)
 
-	c.text(14, 24, 264, colMuted, fitText(14, a.hint, mainW-48))
+	a.drawHintOrNotice(c)
 
-	c.fill(0, 584, mainW, 1, colBorder)
+	c.fill(28, edDividerY, a.winW-56, 1, colBorder)
 	drawButton(c, rBackup, "开始备份", btnPrimary, a.running)
 
 	a.drawDiskDropdown(c)
@@ -555,8 +586,8 @@ func (a *App) drawElasticDropdown(c *canvas) {
 	itemH := 38
 	opts := a.elasticOptions()
 	listR := rect{rElastic.x, rElastic.y + rElastic.h + 2, rElastic.w, len(opts)*itemH + 4}
-	if listR.y+listR.h > mainH-76 {
-		listR.h = mainH - 76 - listR.y
+	if listR.y+listR.h > a.winH-76 {
+		listR.h = a.winH - 76 - listR.y
 	}
 	c.rbox(listR.x, listR.y, listR.w, listR.h, 6, colPanel, colBorder)
 	for i := range opts {
@@ -575,7 +606,7 @@ func (a *App) drawElasticDropdown(c *canvas) {
 func (a *App) renderRestoreTab(c *canvas) {
 	a.drawDiskSelect(c, "目标磁盘")
 
-	c.text(15, 24, vtop(15, rPath.y, rPath.h), colText, "输入镜像")
+	c.text(15, 36, vtop(15, rPath.y, rPath.h), colText, "输入镜像")
 	drawEntry(c, rPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rBrowse, "浏览...", btnSecondary, a.running)
 
@@ -598,130 +629,12 @@ func (a *App) renderRestoreTab(c *canvas) {
 	c.text(14, rExpand.x+28, vtop(14, rExpand.y, rExpand.h), expCol,
 		fitText(14, "恢复时自动扩容到目标盘剩余空间（优先弹性分区，未标记时扩容最后分区）", rExpand.w-28))
 
-	c.text(14, 24, 264, colMuted, fitText(14, a.hint, mainW-48))
+	a.drawHintOrNotice(c)
 
-	c.fill(0, 584, mainW, 1, colBorder)
+	c.fill(28, edDividerY, a.winW-56, 1, colBorder)
 	drawButton(c, rRestore, "开始恢复", btnDanger, a.running)
 
 	a.drawDiskDropdown(c)
-}
-
-// ---------- 弹窗 ----------
-
-type mbtn struct {
-	r       rect
-	label   string
-	primary bool
-	danger  bool
-}
-
-type modalGeom struct {
-	box   rect
-	lines []string
-	btns  []mbtn
-}
-
-const (
-	mInfo = iota
-	mConfirm
-	mProgress
-)
-
-func (a *App) layoutModal(m *modal) modalGeom {
-	w := 540
-	pad := 28
-	if m.kind == mProgress {
-		w = 580
-	}
-	innerW := w - pad*2
-	titleH := 30
-	var lines []string
-	var msgH int
-	if m.kind == mProgress {
-		msgH = 22 + 14 + 12 + 12 + 20
-		if a.prog.log != "" {
-			msgH += 22
-		}
-	} else {
-		lines = wrapText(14, m.msg, innerW)
-		msgH = len(lines) * 22
-	}
-	h := pad + titleH + 10 + msgH + 16 + 38 + pad
-	box := rect{(mainW - w) / 2, (mainH - h) / 2, w, h}
-	btnY := box.y + h - pad - 38
-	var btns []mbtn
-	switch m.kind {
-	case mInfo:
-		label := m.okText
-		if label == "" {
-			label = "确定"
-		}
-		btns = append(btns, mbtn{rect{box.x + w - pad - 96, btnY, 96, 38}, label, true, false})
-	case mConfirm:
-		okLabel := m.okText
-		if okLabel == "" {
-			okLabel = "确定"
-		}
-		cancelLabel := m.cancelText
-		if cancelLabel == "" {
-			cancelLabel = "取消"
-		}
-		okX := box.x + w - pad - 96
-		cancelX := okX - 10 - 96
-		btns = append(btns, mbtn{rect{cancelX, btnY, 96, 38}, cancelLabel, false, false})
-		btns = append(btns, mbtn{rect{okX, btnY, 96, 38}, okLabel, true, m.danger})
-	case mProgress:
-		btns = append(btns, mbtn{rect{box.x + w - pad - 96, btnY, 96, 38}, "取消", false, false})
-	}
-	return modalGeom{box: box, lines: lines, btns: btns}
-}
-
-func (a *App) drawModal(c *canvas) {
-	m := a.modal
-	g := a.layoutModal(m)
-	c.blend(0, 0, mainW, mainH, color.RGBA{0, 0, 0, 255}, 140)
-	box := g.box
-	pad := 28
-	c.rbox(box.x, box.y, box.w, box.h, 10, colPanel, colBorder)
-	titleCol := colText
-	if m.err {
-		titleCol = colErr
-	}
-	c.text(18, box.x+pad, box.y+pad-4, titleCol, m.title)
-	curY := box.y + pad + 30 + 10
-	innerW := box.w - pad*2
-	if m.kind == mProgress {
-		elapsed := time.Since(m.start).Round(time.Second)
-		status := fmt.Sprintf("%s   已用时 %s", a.prog.stageName, elapsed)
-		if a.prog.frac > 0 {
-			status = fmt.Sprintf("%s  %.0f%%   已用时 %s", a.prog.stageName, a.prog.frac*100, elapsed)
-		}
-		c.text(14, box.x+pad, curY, colText, fitText(14, status, innerW))
-		curY += 22 + 14
-		bar := rect{box.x + pad, curY, innerW, 12}
-		c.rbox(bar.x, bar.y, bar.w, bar.h, 6, colInput, colBorder)
-		pw := int(float64(innerW-4) * a.prog.overall / 100)
-		if pw > 0 {
-			c.rrect(bar.x+2, bar.y+2, pw, bar.h-4, 4, colAccent)
-		}
-		curY += 12 + 12
-		c.text(13, box.x+pad, curY, colMuted, fitText(13, a.prog.log, innerW))
-	} else {
-		for _, ln := range g.lines {
-			c.text(14, box.x+pad, curY, colText, ln)
-			curY += 22
-		}
-	}
-	for _, b := range g.btns {
-		st := btnSecondary
-		if b.primary {
-			st = btnPrimary
-		}
-		if b.danger {
-			st = btnDanger
-		}
-		drawButton(c, b.r, b.label, st, false)
-	}
 }
 
 // ---------- 文件选择窗口 ----------

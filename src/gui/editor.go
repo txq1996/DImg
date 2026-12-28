@@ -12,10 +12,8 @@ import (
 )
 
 const (
-	edListTop    = 178
-	edListBottom = 544
-	edRowStep    = 46
-	edRowH       = 42
+	edRowStep = 46
+	edRowH    = 42
 )
 
 func guiExpandableFS(fs string) bool {
@@ -44,20 +42,21 @@ func formatGrowBytes(b uint64) string {
 	return fmt.Sprintf("+%d", b)
 }
 
-func editSaveRect() rect {
-	return rect{mainW - 24 - 110, mainH - 24 - 38, 110, 38}
+func (a *App) editSaveRect() rect {
+	return rect{a.winW - 32 - 110, edSaveY, 110, 38}
 }
 
 func (a *App) editRowGrowRect(rowY int) rect {
-	return rect{380, rowY + 4, 150, 34}
+	ex := a.winW - 32 - 150
+	return rect{ex - 20 - 150, rowY + 4, 150, 34}
 }
 
 func (a *App) editRowElasticRect(rowY int) rect {
-	return rect{572, rowY + 4, 150, 34}
+	return rect{a.winW - 32 - 150, rowY + 4, 150, 34}
 }
 
 func (a *App) editRowsVisible() int {
-	n := (edListBottom - edListTop + (edRowStep - edRowH)) / edRowStep
+	n := (edListBottomY - edListTopY + (edRowStep - edRowH)) / edRowStep
 	if n < 1 {
 		n = 1
 	}
@@ -87,6 +86,8 @@ func (a *App) loadEditTab() {
 	a.editScroll = 0
 	a.editPath = path
 	a.editErr = ""
+	a.notice = ""
+	a.noticeErr = false
 	if path == "" {
 		a.editErr = "请填写镜像路径，或点击“浏览...”选择 .dimg 镜像"
 		a.dirtyMain = true
@@ -115,7 +116,7 @@ func (a *App) loadEditTab() {
 		}
 		fsOK := guiExpandableFS(p.FSType)
 		a.editElasticEligible[i] = fsOK
-		a.editGrowEligible[i] = fsOK && p.Payload == "part"
+		a.editGrowEligible[i] = fsOK && (p.Payload == "part" || p.FSType == "swap")
 		if p.GrowBytes > 0 {
 			a.editEntries[i].set(formatGrowBytes(p.GrowBytes))
 		}
@@ -133,6 +134,8 @@ func (a *App) switchTab(tab int) {
 	a.ddElasticOpen = false
 	a.focusField = 0
 	a.editFocusIdx = -1
+	a.notice = ""
+	a.noticeErr = false
 	if tab == 2 {
 		a.loadEditTab()
 	}
@@ -226,6 +229,8 @@ func (a *App) editTabClick(x, y int, btn xproto.Button) {
 	}
 	a.editFocusIdx = -1
 	a.focusField = 0
+	a.notice = ""
+	a.noticeErr = false
 	switch {
 	case rEditPath.hit(x, y):
 		a.focusField = 1
@@ -239,7 +244,7 @@ func (a *App) editTabClick(x, y int, btn xproto.Button) {
 		a.focusField = 0
 		a.loadEditTab()
 		return
-	case editSaveRect().hit(x, y):
+	case a.editSaveRect().hit(x, y):
 		a.editorSave()
 		return
 	}
@@ -247,11 +252,11 @@ func (a *App) editTabClick(x, y int, btn xproto.Button) {
 		a.dirtyMain = true
 		return
 	}
-	if y >= edListTop && y < edListBottom && x >= 20 && x < mainW-20 {
-		row := (y - edListTop) / edRowStep
+	if y >= edListTopY && y < edListBottomY && x >= 24 && x < a.winW-24 {
+		row := (y - edListTopY) / edRowStep
 		idx := a.editScroll + row
 		if row >= 0 && row < a.editRowsVisible() && idx >= 0 && idx < len(a.editHeader.Partitions) {
-			rowY := edListTop + row*edRowStep
+			rowY := edListTopY + row*edRowStep
 			if a.editRowElasticRect(rowY).hit(x, y) {
 				if a.editElasticEligible[idx] {
 					if a.editElasticIdx == idx {
@@ -325,14 +330,22 @@ func (a *App) editorSave() {
 		return
 	}
 	a.loadEditTab()
-	a.showInfo("完成", "镜像元数据已更新\n\n镜像: "+filepath.Base(path)+"\n\n原始分区数据未改动，恢复时会按新的分区大小布局并扩容对应文件系统。")
+	a.notice = "镜像元数据已更新（" + filepath.Base(path) + "）：原始分区数据未改动，恢复时按新的分区大小布局并扩容对应文件系统。"
+	a.noticeErr = false
+	a.dirtyMain = true
 }
 
 func (a *App) renderEditTab(c *canvas) {
-	c.text(15, 24, vtop(15, rEditPath.y, rEditPath.h), colText, "镜像路径")
+	W := a.winW
+	c.text(15, 36, vtop(15, rEditPath.y, rEditPath.h), colText, "镜像路径")
 	drawEntry(c, rEditPath, &a.pathE, a.focusField == 1, "例如 /mnt/disk/sda.dimg，可直接粘贴路径", 15)
 	drawButton(c, rEditBrowse, "浏览...", btnSecondary, a.running)
 	drawButton(c, rEditLoad, "加载", btnSecondary, a.running)
+
+	rowX := 24
+	rowW := W - 48
+	growX := a.editRowGrowRect(0).x
+	elasticX := a.editRowElasticRect(0).x
 
 	if a.editHeader == nil {
 		msg := a.editErr
@@ -341,15 +354,15 @@ func (a *App) renderEditTab(c *canvas) {
 			msg = "请填写镜像路径并点击“加载”"
 			col = colMuted
 		}
-		c.text(14, 28, 140, col, fitText(14, msg, mainW-56))
+		c.text(14, 36, edInfoY+4, col, fitText(14, msg, W-72))
 	} else {
 		h := a.editHeader
-		info := fmt.Sprintf("源盘 %s · 原始容量 %s · %d 个分区   （只能扩大 partclone 备份的可扩容主分区，原始数据保持不变）",
+		info := fmt.Sprintf("源盘 %s · 原始容量 %s · %d 个分区   （只能扩大 partclone 备份或 swap 的可扩容主分区，原始数据保持不变）",
 			h.SourceDisk, fmtSize(h.DiskBytes), len(h.Partitions))
-		c.text(13, 24, 136, colMuted, fitText(13, info, mainW-48))
-		c.text(14, 32, 160, colMuted, "分区 / 文件系统 / 原始大小")
-		c.text(14, 392, 160, colMuted, "扩容大小（如 +20G）")
-		c.text(14, 584, 160, colMuted, "弹性分区")
+		c.text(13, 36, edInfoY, colMuted, fitText(13, info, W-72))
+		c.text(14, 36, edColHdrY, colMuted, "分区 / 文件系统 / 原始大小")
+		c.text(14, growX, edColHdrY, colMuted, "扩容大小（如 +20G）")
+		c.text(14, elasticX, edColHdrY, colMuted, "弹性分区")
 
 		visible := a.editRowsVisible()
 		n := len(h.Partitions)
@@ -368,15 +381,15 @@ func (a *App) renderEditTab(c *canvas) {
 			if idx >= n {
 				break
 			}
-			rowY := edListTop + i*edRowStep
-			c.rrect(20, rowY, mainW-40, edRowH, 6, colPanel)
+			rowY := edListTopY + i*edRowStep
+			c.rrect(rowX, rowY, rowW, edRowH, 6, colPanel)
 			p := h.Partitions[idx]
 			fs := p.FSType
 			if fs == "" {
 				fs = "未知"
 			}
 			label := fmt.Sprintf("%s  %s  %s", p.Path, fs, fmtSize(p.Size))
-			c.text(14, 32, vtop(14, rowY, edRowH), colText, fitText(14, label, 330))
+			c.text(14, 36, vtop(14, rowY, edRowH), colText, fitText(14, label, growX-48))
 
 			growR := a.editRowGrowRect(rowY)
 			if a.editGrowEligible[idx] {
@@ -405,9 +418,9 @@ func (a *App) renderEditTab(c *canvas) {
 			c.text(14, cb.x+26, vtop(14, rowY, edRowH), ecol, "弹性分区")
 		}
 		if n > visible {
-			trackX := mainW - 16
-			trackY := edListTop
-			trackH := edListBottom - edListTop
+			trackX := W - 18
+			trackY := edListTopY
+			trackH := edListBottomY - edListTopY
 			c.rrect(trackX, trackY, 4, trackH, 2, colPanelHi)
 			thumbH := trackH * visible / n
 			if thumbH < 24 {
@@ -420,11 +433,17 @@ func (a *App) renderEditTab(c *canvas) {
 			c.rrect(trackX, thumbY, 4, thumbH, 2, colMuted)
 		}
 		if a.editErr != "" {
-			c.text(13, 24, 552, colErr, fitText(13, a.editErr, mainW-48))
+			c.text(13, 36, edErrorY, colErr, fitText(13, a.editErr, W-72))
+		} else if a.notice != "" {
+			col := colOk
+			if a.noticeErr {
+				col = colErr
+			}
+			c.text(13, 36, edErrorY, col, fitText(13, a.notice, W-72))
 		}
 	}
-	c.fill(0, 584, mainW, 1, colBorder)
+	c.fill(28, edDividerY, W-56, 1, colBorder)
 	if a.editHeader != nil {
-		drawButton(c, editSaveRect(), "保存修改", btnPrimary, a.running)
+		drawButton(c, a.editSaveRect(), "保存修改", btnPrimary, a.running)
 	}
 }

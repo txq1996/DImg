@@ -40,19 +40,6 @@ type progState struct {
 	log       string
 }
 
-type modal struct {
-	kind       int
-	title      string
-	msg        string
-	okText     string
-	cancelText string
-	danger     bool
-	err        bool
-	onOK       func()
-	onCancel   func()
-	start      time.Time
-}
-
 type browser struct {
 	win      xproto.Window
 	gc       xproto.Gcontext
@@ -78,6 +65,8 @@ type App struct {
 	winMain xproto.Window
 	gcMain  xproto.Gcontext
 	pixMain xproto.Pixmap
+	winW    int
+	winH    int
 
 	disks         []diskInfo
 	diskOptions   []string
@@ -102,8 +91,11 @@ type App struct {
 	editScroll          int
 	editErr             string
 
+	notice    string
+	noticeErr bool
+	flow      *opFlow
+
 	browse *browser
-	modal  *modal
 
 	running    bool
 	opCanceled bool
@@ -179,6 +171,9 @@ func main() {
 	}
 
 	a.winMain, a.gcMain, a.pixMain = a.newWindow(mainW, mainH, appTitle)
+	a.winW, a.winH = mainW, mainH
+	a.layoutMain()
+	a.setMinSizeHints()
 	a.focusField = 1
 	xproto.MapWindowChecked(conn, a.winMain)
 
@@ -213,7 +208,7 @@ func main() {
 		case fn := <-a.ui:
 			fn()
 		case <-ticker.C:
-			if a.running && a.modal != nil && a.modal.kind == mProgress {
+			if a.running && a.flow != nil && a.flow.phase == flowRunning {
 				a.dirtyMain = true
 			}
 		}
@@ -268,6 +263,35 @@ func (a *App) newWindow(w, h int, title string) (xproto.Window, xproto.Gcontext,
 		fatal("CreatePixmap", err)
 	}
 	return win, gc, pix
+}
+
+func (a *App) setMinSizeHints() {
+	// ICCCM WM_NORMAL_HINTS: PMinSize | PBaseSize, 允许自由放大，最小 720x560
+	vals := []uint32{0x10 | 0x100, 0, 0, uint32(mainW), uint32(mainH), minWinW, minWinH,
+		0, 0, 0, 0, 0, 0, 0, 0, minWinW, minWinH, 0}
+	buf := make([]byte, len(vals)*4)
+	for i, v := range vals {
+		binary.LittleEndian.PutUint32(buf[i*4:], v)
+	}
+	xproto.ChangeProperty(a.conn, xproto.PropModeReplace, a.winMain,
+		intern(a.conn, "WM_NORMAL_HINTS"), intern(a.conn, "WM_SIZE_HINTS"), 32, uint32(len(vals)), buf)
+}
+
+func (a *App) recreateMainPixmap() {
+	if a.pixMain != 0 {
+		xproto.FreePixmap(a.conn, a.pixMain)
+		a.pixMain = 0
+	}
+	pix, err := xproto.NewPixmapId(a.conn)
+	if err != nil {
+		return
+	}
+	if err := xproto.CreatePixmapChecked(a.conn, byte(a.scr.RootDepth), pix, xproto.Drawable(a.scr.Root),
+		uint16(a.winW), uint16(a.winH)).Check(); err != nil {
+		fmt.Fprintln(os.Stderr, "pixmap:", err)
+		return
+	}
+	a.pixMain = pix
 }
 
 func (a *App) present(win xproto.Window, pix xproto.Pixmap, gc xproto.Gcontext, c *canvas) {
@@ -333,6 +357,24 @@ func (a *App) handleEvent(ev xgb.Event) bool {
 		if e.Window == a.winMain || (a.browse != nil && e.Window == a.browse.win) {
 			_ = xproto.SetInputFocusChecked(a.conn, 2, e.Window, xproto.TimeCurrentTime).Check()
 		}
+	case xproto.ConfigureNotifyEvent:
+		if e.Window == a.winMain {
+			nw, nh := int(e.Width), int(e.Height)
+			if nw < minWinW {
+				nw = minWinW
+			}
+			if nh < minWinH {
+				nh = minWinH
+			}
+			if nw != a.winW || nh != a.winH {
+				a.winW, a.winH = nw, nh
+				a.layoutMain()
+				a.recreateMainPixmap()
+				a.dirtyMain = true
+			}
+		} else if a.browse != nil && e.Window == a.browse.win {
+			a.dirtyBrowse = true
+		}
 	case xproto.ButtonPressEvent:
 		a.handleButton(e)
 	case xproto.KeyPressEvent:
@@ -370,9 +412,9 @@ func (a *App) handleButton(e xproto.ButtonPressEvent) {
 }
 
 func (a *App) mainClick(x, y int, btn xproto.Button) {
-	if a.modal != nil {
+	if a.flow != nil {
 		if btn == 1 {
-			a.modalClick(x, y)
+			a.flowClick(x, y)
 		}
 		return
 	}
@@ -539,61 +581,13 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 	}
 }
 
-func (a *App) modalClick(x, y int) {
-	m := a.modal
-	if m == nil {
-		return
-	}
-	g := a.layoutModal(m)
-	for i, b := range g.btns {
-		if !b.r.hit(x, y) {
-			continue
-		}
-		switch m.kind {
-		case mInfo:
-			a.modal = nil
-			a.dirtyMain = true
-		case mConfirm:
-			a.modal = nil
-			a.dirtyMain = true
-			if i == 1 && m.onOK != nil {
-				m.onOK()
-			}
-		case mProgress:
-			if m.onCancel != nil {
-				m.onCancel()
-			}
-		}
-		return
-	}
-}
-
 func (a *App) handleKey(e xproto.KeyPressEvent) {
 	shift := e.State&xproto.KeyButMaskShift != 0
 	ctrl := e.State&xproto.KeyButMaskControl != 0
 	ks := a.keysym(e.Detail, shift)
 	if e.Event == a.winMain {
-		if a.modal != nil {
-			switch ks {
-			case ksEscape:
-				if a.modal.kind == mInfo || a.modal.kind == mConfirm {
-					a.modal = nil
-					a.dirtyMain = true
-				}
-			case ksReturn, ksKPEnter:
-				m := a.modal
-				switch m.kind {
-				case mInfo:
-					a.modal = nil
-					a.dirtyMain = true
-				case mConfirm:
-					a.modal = nil
-					a.dirtyMain = true
-					if m.onOK != nil {
-						m.onOK()
-					}
-				}
-			}
+		if a.flow != nil {
+			a.flowKey(ks)
 			return
 		}
 		if a.tab == 2 && a.editFocusIdx >= 0 && a.editFocusIdx < len(a.editEntries) {
@@ -657,6 +651,10 @@ func (a *App) handleKey(e xproto.KeyPressEvent) {
 }
 
 func (a *App) mainEntryAction(act string) {
+	if act == "edit" || act == "paste" || act == "cut" {
+		a.notice = ""
+		a.noticeErr = false
+	}
 	switch act {
 	case "paste":
 		a.requestPaste(a.winMain, 1)
@@ -882,12 +880,22 @@ func (a *App) updateHint() {
 // ---------- 提示弹窗 ----------
 
 func (a *App) showInfo(title, msg string) {
-	a.modal = &modal{kind: mInfo, title: title, msg: msg, okText: "确定"}
+	if title == "" || title == "提示" {
+		a.notice = msg
+	} else {
+		a.notice = title + "：" + msg
+	}
+	a.noticeErr = false
 	a.dirtyMain = true
 }
 
 func (a *App) showErr(title, msg string) {
-	a.modal = &modal{kind: mInfo, title: title, msg: msg, okText: "确定", err: true}
+	if title == "" {
+		a.notice = msg
+	} else {
+		a.notice = title + "：" + msg
+	}
+	a.noticeErr = true
 	a.dirtyMain = true
 }
 
@@ -1117,6 +1125,8 @@ func (a *App) onBackup() {
 	if a.running {
 		return
 	}
+	a.notice = ""
+	a.noticeErr = false
 	d, ok := a.currentDisk()
 	if !ok {
 		a.showInfo("提示", "请先在下拉框中选择磁盘")
@@ -1167,18 +1177,23 @@ func (a *App) onBackup() {
 		}
 		elasticDesc = fmt.Sprintf("%s (%s)", ep.Path, fs)
 	}
-	msg := fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n弹性分区: %s\n\n备份过程请勿断电或拔出磁盘。",
-		d.Path, fmtSize(d.Size), len(d.Children), target, elasticDesc)
-	if exists {
-		msg = fmt.Sprintf("源磁盘: %s (%s，%d 个分区)\n输出镜像: %s\n弹性分区: %s\n\n目标镜像已存在，开始备份将覆盖它！\n备份过程请勿断电或拔出磁盘。",
-			d.Path, fmtSize(d.Size), len(d.Children), target, elasticDesc)
+	lines := []string{
+		fmt.Sprintf("源磁盘: %s（%s，%d 个分区）", d.Path, fmtSize(d.Size), len(d.Children)),
+		fmt.Sprintf("输出镜像: %s", target),
+		fmt.Sprintf("弹性分区: %s", elasticDesc),
+		"",
 	}
-	a.modal = &modal{
-		kind: mConfirm, title: "确认备份", msg: msg,
-		okText: "开始备份", cancelText: "取消",
-		onOK: func() {
+	if exists {
+		lines = append(lines, "目标镜像已存在，开始备份将覆盖它！")
+	}
+	lines = append(lines, "备份过程请勿断电或拔出磁盘。")
+	a.flow = &opFlow{
+		kind: "backup", phase: flowConfirm, title: "确认备份", lines: lines,
+		okText: "开始备份", cancelText: "返回",
+		onConfirm: func() {
 			if exists {
 				if err := os.Remove(target); err != nil {
+					a.flow = nil
 					a.showErr("无法覆盖已有文件", err.Error())
 					return
 				}
@@ -1194,6 +1209,8 @@ func (a *App) onRestore() {
 	if a.running {
 		return
 	}
+	a.notice = ""
+	a.noticeErr = false
 	d, ok := a.currentDisk()
 	if !ok {
 		a.showInfo("提示", "请先在下拉框中选择磁盘")
@@ -1256,10 +1273,10 @@ func (a *App) onRestore() {
 			msg += "\n\n已勾选扩容：但目标盘没有多余空间，将跳过扩容。"
 		}
 	}
-	a.modal = &modal{
-		kind: mConfirm, title: "确认恢复", msg: msg,
-		okText: "确认恢复", cancelText: "取消", danger: true,
-		onOK: func() {
+	a.flow = &opFlow{
+		kind: "restore", phase: flowConfirm, title: "确认恢复", lines: strings.Split(msg, "\n"),
+		okText: "确认恢复", cancelText: "返回", danger: true,
+		onConfirm: func() {
 			a.startOp("restore", d, path, h, 0)
 		},
 	}
@@ -1274,6 +1291,7 @@ func (a *App) post(fn func()) {
 func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elasticN int) {
 	cli, err := findCLI()
 	if err != nil {
+		a.flow = nil
 		a.showErr("无法启动", err.Error())
 		return
 	}
@@ -1319,6 +1337,7 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	cmd.Env = append(os.Environ(), "DIMG_VERBOSE=1")
 	pr, pw, err := os.Pipe()
 	if err != nil {
+		a.flow = nil
 		a.showErr("无法启动", err.Error())
 		return
 	}
@@ -1330,6 +1349,7 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	if err := cmd.Start(); err != nil {
 		pw.Close()
 		pr.Close()
+		a.flow = nil
 		a.showErr("启动失败", err.Error())
 		return
 	}
@@ -1337,14 +1357,20 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 	a.running = true
 	a.opCanceled = false
 	a.prog = progState{stageName: "准备中..."}
-	m := &modal{kind: mProgress, title: title, start: time.Now()}
-	m.onCancel = func() {
+	flowStart := time.Now()
+	if a.flow == nil {
+		a.flow = &opFlow{kind: kind}
+	}
+	a.flow.phase = flowRunning
+	a.flow.title = title
+	a.flow.start = flowStart
+	a.flow.resultMsg = ""
+	a.flow.onCancel = func() {
 		a.opCanceled = true
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 	}
-	a.modal = m
 	a.dirtyMain = true
 
 	go func() {
@@ -1450,18 +1476,28 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 			}
 		}
 		werr := cmd.Wait()
-		elapsed := time.Since(m.start).Round(time.Second)
+		elapsed := time.Since(flowStart).Round(time.Second)
 		finalLogs := append([]string(nil), logLines...)
 		a.post(func() {
-			a.modal = nil
 			a.running = false
 			a.dirtyMain = true
 			if err := a.loadDisks(); err != nil {
 				// 忽略刷新失败
 			}
 			a.updateHint()
+			f := a.flow
+			if f == nil {
+				f = &opFlow{kind: kind}
+				a.flow = f
+			}
+			f.onCancel = nil
+			f.okText = "返回"
+			f.cancelText = ""
 			if a.opCanceled {
-				a.showInfo("已取消", "操作已取消。")
+				f.phase = flowDone
+				f.title = "已取消"
+				f.resultMsg = "操作已取消。"
+				f.resultErr = false
 				return
 			}
 			if werr != nil {
@@ -1469,13 +1505,20 @@ func (a *App) startOp(kind string, d diskInfo, path string, h *imageHeader, elas
 				if len(finalLogs) > 0 {
 					msg += "\n\n最近输出:\n" + strings.Join(finalLogs, "\n")
 				}
-				a.showErr("操作失败", msg)
+				f.phase = flowError
+				f.title = "操作失败"
+				f.resultMsg = msg
+				f.resultErr = true
 				return
 			}
+			f.phase = flowDone
+			f.resultErr = false
 			if kind == "backup" {
-				a.showInfo("完成", fmt.Sprintf("备份完成\n\n镜像文件: %s\n用时: %s", path, elapsed))
+				f.title = "备份完成"
+				f.resultMsg = fmt.Sprintf("镜像文件: %s\n用时: %s", path, elapsed)
 			} else {
-				a.showInfo("完成", fmt.Sprintf("恢复完成\n\n目标磁盘: %s\n用时: %s\n\n请检查目标盘启动与数据是否正常。", d.Path, elapsed))
+				f.title = "恢复完成"
+				f.resultMsg = fmt.Sprintf("目标磁盘: %s\n用时: %s\n\n请检查目标盘启动与数据是否正常。", d.Path, elapsed)
 			}
 		})
 	}()
