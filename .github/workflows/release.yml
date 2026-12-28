@@ -28,9 +28,9 @@ jobs:
       # 不需要 cgo / C 工具链 / qemu / Alpine chroot，直接按 GOARCH 交叉编译即可。
       - uses: actions/setup-go@v5
         with:
-          go-version-file: gui/go.mod
+          go-version-file: src/gui/go.mod
           cache: true
-          cache-dependency-path: gui/go.sum
+          cache-dependency-path: src/gui/go.sum
 
       - name: Build packages
         run: |
@@ -45,11 +45,11 @@ jobs:
             mkdir -p "$work/out"
 
             echo "==> [$pkg_arch] build dimg"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
-              go build -trimpath -ldflags="-s -w" -o "$work/out/dimg" dimg.go
+            (cd src && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "$work/out/dimg" .)
 
             echo "==> [$pkg_arch] build dimg-gui"
-            (cd gui && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+            (cd src/gui && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
               go build -trimpath -ldflags="-s -w" -o "$work/out/dimg-gui" .)
 
             cp LICENSE "$work/out/"

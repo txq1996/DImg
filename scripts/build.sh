@@ -16,13 +16,13 @@ export GOARCH="${GOARCH:-amd64}"
 
 build_cli() {
     echo "==> build dimg ($GOOS/$GOARCH)"
-    cd "$ROOT"
-    go build -trimpath -ldflags="-s -w" -o "$ROOT/dimg" "$ROOT/dimg.go"
+    cd "$ROOT/src"
+    go build -trimpath -ldflags="-s -w" -o "$ROOT/dimg" .
 }
 
 build_gui() {
     echo "==> build dimg-gui ($GOOS/$GOARCH)"
-    cd "$ROOT/gui"
+    cd "$ROOT/src/gui"
     go build -trimpath -ldflags="-s -w" -o "$ROOT/dimg-gui" .
 }
 
