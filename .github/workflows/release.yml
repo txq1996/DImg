@@ -36,6 +36,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BUILD_COMMIT="$(git rev-parse --short HEAD)"
 
           build_arch() {
             pkg_arch="$1"   # 产物命名: amd64 / arm64 / loongarch64
@@ -50,7 +52,9 @@ jobs:
 
             echo "==> [$pkg_arch] build dimg-gui"
             (cd src/gui && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
-              go build -trimpath -ldflags="-s -w" -o "$work/out/dimg-gui" .)
+              go build -trimpath \
+                -ldflags="-s -w -X main.buildDate=${BUILD_DATE} -X main.buildCommit=${BUILD_COMMIT}" \
+                -o "$work/out/dimg-gui" .)
 
             cp LICENSE "$work/out/"
             # 固定包内结构：根目录下 dimg / dimg-gui / LICENSE；用 gzip -9 尽量减小发布包体积

@@ -280,7 +280,31 @@ func (c *canvas) blend(x, y, w, h int, col color.RGBA, alpha uint8) {
 	}
 }
 
+func (c *canvas) blendPix(x, y int, col color.RGBA, cov float64) {
+	if x < 0 || x >= c.w || y < 0 || y >= c.h || cov <= 0 {
+		return
+	}
+	off := y*c.img.Stride + x*4
+	pix := c.img.Pix
+	if cov >= 1 {
+		pix[off], pix[off+1], pix[off+2], pix[off+3] = col.R, col.G, col.B, 255
+		return
+	}
+	a := int(cov*255 + 0.5)
+	if a <= 0 {
+		return
+	}
+	ia := 255 - a
+	pix[off] = uint8((int(pix[off])*ia + int(col.R)*a + 127) / 255)
+	pix[off+1] = uint8((int(pix[off+1])*ia + int(col.G)*a + 127) / 255)
+	pix[off+2] = uint8((int(pix[off+2])*ia + int(col.B)*a + 127) / 255)
+	pix[off+3] = 255
+}
+
 func (c *canvas) rrect(x, y, w, h, r int, col color.RGBA) {
+	if w <= 0 || h <= 0 {
+		return
+	}
 	if r <= 0 || w < 2 || h < 2 {
 		c.fill(x, y, w, h, col)
 		return
@@ -291,29 +315,34 @@ func (c *canvas) rrect(x, y, w, h, r int, col color.RGBA) {
 	if r > h/2 {
 		r = h / 2
 	}
+	if h > 2*r {
+		c.fill(x, y+r, w, h-2*r, col)
+	}
+	if w > 2*r {
+		c.fill(x+r, y, w-2*r, r, col)
+		c.fill(x+r, y+h-r, w-2*r, r, col)
+	}
 	rr := float64(r)
-	for yy := 0; yy < h; yy++ {
-		inset := 0
-		if yy < r || yy >= h-r {
-			var dy float64
-			if yy < r {
-				dy = rr - float64(yy) - 0.5
-			} else {
-				dy = float64(yy) - (float64(h-r) + 0.5)
+	drawCorner := func(cx, cy, x0, y0 int) {
+		for yy := y0; yy < y0+r; yy++ {
+			if yy < 0 || yy >= c.h {
+				continue
 			}
-			hw := math.Sqrt(rr*rr - dy*dy)
-			inset = int(math.Ceil(rr - hw))
-			if inset < 0 {
-				inset = 0
+			py := float64(yy) + 0.5
+			for xx := x0; xx < x0+r; xx++ {
+				if xx < 0 || xx >= c.w {
+					continue
+				}
+				px := float64(xx) + 0.5
+				d := math.Hypot(px-float64(cx), py-float64(cy))
+				c.blendPix(xx, yy, col, rr-d+0.5)
 			}
-			if inset > r {
-				inset = r
-			}
-		}
-		if w-2*inset > 0 {
-			c.fill(x+inset, y+yy, w-2*inset, 1, col)
 		}
 	}
+	drawCorner(x+r, y+r, x, y)
+	drawCorner(x+w-r, y+r, x+w-r, y)
+	drawCorner(x+r, y+h-r, x, y+h-r)
+	drawCorner(x+w-r, y+h-r, x+w-r, y+h-r)
 }
 
 func (c *canvas) rbox(x, y, w, h, r int, fill, border color.RGBA) {

@@ -78,7 +78,7 @@ func formatGrowBytes(b uint64) string {
 }
 
 func (a *App) editSaveRect() rect {
-	return rect{a.winW - 20 - 96, edSaveY, 96, 38}
+	return rect{a.winW - 20 - actionBtnW, edSaveY, actionBtnW, 38}
 }
 
 func (a *App) editRowGrowRect(rowY int) rect {

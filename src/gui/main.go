@@ -98,10 +98,11 @@ type App struct {
 	editScroll       int
 	editErr          string
 
-	notice    string
-	noticeErr bool
-	infoOpen  bool
-	flow      *opFlow
+	notice       string
+	noticeErr    bool
+	infoOpen     bool
+	infoFirstRow int
+	flow         *opFlow
 
 	browse *browser
 
@@ -184,6 +185,7 @@ func main() {
 	a.layoutMain()
 	a.setMinSizeHints()
 	a.focusField = 1
+	go func() { _ = a.infoRows() }()
 	xproto.MapWindowChecked(conn, a.winMain)
 
 	if err := a.loadDisks(); err != nil {
@@ -451,8 +453,16 @@ func (a *App) mainClick(x, y int, btn xproto.Button) {
 		return
 	}
 	if a.infoOpen {
+		if btn == 4 {
+			a.infoScroll(-1)
+			return
+		}
+		if btn == 5 {
+			a.infoScroll(1)
+			return
+		}
 		if btn == 1 {
-			panel, closeR, _ := a.infoLayout()
+			panel, closeR, _, _ := a.infoLayout(a.infoRows())
 			if closeR.hit(x, y) || !panel.hit(x, y) {
 				a.infoOpen = false
 				a.dirtyMain = true
@@ -646,9 +656,14 @@ func (a *App) handleKey(e xproto.KeyPressEvent) {
 	ks := a.keysym(e.Detail, shift)
 	if e.Event == a.winMain {
 		if a.infoOpen {
-			if ks == ksEscape || ks == ksReturn || ks == ksKPEnter {
+			switch ks {
+			case ksEscape, ksReturn, ksKPEnter:
 				a.infoOpen = false
 				a.dirtyMain = true
+			case 0xff52, 0xff55: // Up / PageUp
+				a.infoScroll(-1)
+			case 0xff54, 0xff56: // Down / PageDown
+				a.infoScroll(1)
 			}
 			return
 		}

@@ -5,6 +5,8 @@ const (
 	minWinH = 400
 )
 
+const actionBtnW = 170
+
 // 动态布局坐标（随主窗口大小变化更新）
 var (
 	edPathY       int
@@ -69,8 +71,8 @@ func (a *App) layoutMain() {
 	}
 
 	bottomY := H - 16 - 38
-	rBackup = rect{W - rightPad - 170, bottomY, 170, 38}
-	rRestore = rect{W - rightPad - 170, bottomY, 170, 38}
+	rBackup = rect{W - rightPad - actionBtnW, bottomY, actionBtnW, 38}
+	rRestore = rect{W - rightPad - actionBtnW, bottomY, actionBtnW, 38}
 
 	// 修改镜像 Tab
 	loadW, browseW := 74, 74

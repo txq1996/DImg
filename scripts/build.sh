@@ -23,7 +23,9 @@ build_cli() {
 build_gui() {
     echo "==> build dimg-gui ($GOOS/$GOARCH)"
     cd "$ROOT/src/gui"
-    go build -trimpath -ldflags="-s -w" -o "$ROOT/dimg-gui" .
+    bdate="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    bcommit="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    go build -trimpath -ldflags="-s -w -X main.buildDate=$bdate -X main.buildCommit=$bcommit" -o "$ROOT/dimg-gui" .
 }
 
 case "$WHAT" in
